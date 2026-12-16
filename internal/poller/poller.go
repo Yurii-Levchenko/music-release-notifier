@@ -9,7 +9,6 @@ package poller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"time"
 
@@ -92,7 +91,6 @@ type Stats struct {
 	SkippedByType int
 }
 
-// Run polls on a schedule until ctx is canceled.
 // ReportProgressTo registers a callback invoked after each completed poll,
 // successful or not: the health signal is "the poller is running", and a poll
 // that failed and logged it is still a running poller. A source outage is the
@@ -103,6 +101,7 @@ func (p *Poller) ReportProgressTo(beat func()) {
 	}
 }
 
+// Run polls on a schedule until ctx is canceled.
 func (p *Poller) Run(ctx context.Context) error {
 	// Wait out the remainder of the interval if a previous process already
 	// polled recently. Without this, a container that restarts often would poll
@@ -196,10 +195,36 @@ func (p *Poller) initialDelay(ctx context.Context) time.Duration {
 	if !found || state.LastPolledAt.IsZero() {
 		return 0
 	}
-	if elapsed := p.now().Sub(state.LastPolledAt); elapsed < p.interval {
-		return p.interval - elapsed
+	// A failed poll counts as an attempt too, so waiting the full interval
+	// after one would turn a restart into a lost day: the short retry lived
+	// only in the memory of the process that is gone.
+	due := p.interval
+	if state.LastError != "" {
+		due = p.nextPollIn(1)
+	}
+	if elapsed := p.now().Sub(state.LastPolledAt); elapsed < due {
+		return due - elapsed
 	}
 	return 0
+}
+
+// errEmptyFeed is a window with nothing in it. The feed covers every artist in
+// MusicBrainz and carries well over a thousand releases a week, so an empty one
+// is a broken answer, not a quiet week. Taken at face value it would record a
+// healthy poll, keep PollerStalled silent and, on the first run, end the
+// seeding with no baseline — and the next good poll would announce a whole week
+// at once.
+var errEmptyFeed = errors.New("the release feed came back empty")
+
+func (p *Poller) fetch(ctx context.Context, days int) ([]listenbrainz.Release, error) {
+	releases, err := p.feed.FreshReleases(ctx, days)
+	if err != nil {
+		return nil, err
+	}
+	if len(releases) == 0 {
+		return nil, errEmptyFeed
+	}
+	return releases, nil
 }
 
 // LinkBackfill fills in artist streaming links that were never looked up.
@@ -381,7 +406,7 @@ func (p *Poller) poll(ctx context.Context) (Stats, error) {
 	stats.Seeded = firstRun
 	notify := !firstRun
 
-	releases, err := p.feed.FreshReleases(ctx, windowDays)
+	releases, err := p.fetch(ctx, windowDays)
 	if err != nil {
 		return stats, err
 	}
@@ -427,6 +452,7 @@ func (p *Poller) poll(ctx context.Context) (Stats, error) {
 		out, err := p.store.Record(ctx, storage.NewRelease{
 			ReleaseGroupMBID: rel.ReleaseGroupMBID,
 			ArtistMBID:       artistMBID,
+			CreditedMBIDs:    rel.ArtistMBIDs,
 			Title:            rel.Title,
 			PrimaryType:      rel.PrimaryType,
 			ReleaseDate:      rel.ReleaseDate,
@@ -461,9 +487,9 @@ func (p *Poller) poll(ctx context.Context) (Stats, error) {
 
 // firstTracked returns the first artist on the release that somebody follows.
 //
-// A collaboration lists several artists, and one subscription is enough to earn
-// one notification. Attributing the release to the matched artist — rather than
-// to the first credited one — keeps it in the right person's list.
+// The release is filed under that artist, which has to be one the artists table
+// knows. Who gets told is a separate question, answered by the fan-out from
+// everybody credited.
 func firstTracked(mbids []string, tracked map[string]struct{}) (string, bool) {
 	for _, id := range mbids {
 		if _, ok := tracked[id]; ok {
@@ -471,11 +497,4 @@ func firstTracked(mbids []string, tracked map[string]struct{}) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-// ErrNotConfigured is returned when the poller is asked to run without a feed.
-var ErrNotConfigured = errors.New("poller: no feed configured")
-
-func (p *Poller) String() string {
-	return fmt.Sprintf("poller(%s, every %s)", sourceName, p.interval)
 }

@@ -36,7 +36,7 @@ const (
 
 // CatchUpStore is the extra storage the catch-up path needs beyond Store.
 type CatchUpStore interface {
-	QueueCatchUp(ctx context.Context, chatID int64, releaseGroupMBID string) (bool, error)
+	QueueCatchUp(ctx context.Context, chatID int64, releaseGroupMBID, artistMBID string) (bool, error)
 }
 
 // feedCache holds one recent catch-up window.
@@ -81,6 +81,7 @@ func (p *Poller) CatchUp(ctx context.Context, chatID int64, artistMBID string) (
 		out, err := p.store.Record(ctx, storage.NewRelease{
 			ReleaseGroupMBID: rel.ReleaseGroupMBID,
 			ArtistMBID:       artistMBID,
+			CreditedMBIDs:    rel.ArtistMBIDs,
 			Title:            rel.Title,
 			PrimaryType:      rel.PrimaryType,
 			ReleaseDate:      rel.ReleaseDate,
@@ -103,7 +104,7 @@ func (p *Poller) CatchUp(ctx context.Context, chatID int64, artistMBID string) (
 		// row is queued as a catch-up, and the message says "recent" rather
 		// than "new" — they can see the date, and calling a three-day-old
 		// release new is a small lie that costs trust in the rest of it.
-		added, err := p.catchUp.QueueCatchUp(ctx, chatID, rel.ReleaseGroupMBID)
+		added, err := p.catchUp.QueueCatchUp(ctx, chatID, rel.ReleaseGroupMBID, artistMBID)
 		if err != nil {
 			p.log.Warn("could not queue a catch-up notification",
 				"release_group", rel.ReleaseGroupMBID, "err", err)
@@ -157,7 +158,7 @@ func (p *Poller) catchUpWindow(ctx context.Context) ([]listenbrainz.Release, err
 		return p.feed3.releases, nil
 	}
 
-	releases, err := p.feed.FreshReleases(ctx, catchUpDays)
+	releases, err := p.fetch(ctx, catchUpDays)
 	if err != nil {
 		// Serve a stale window rather than nothing: a slightly old answer to
 		// "did they release something this week" beats no answer, and the

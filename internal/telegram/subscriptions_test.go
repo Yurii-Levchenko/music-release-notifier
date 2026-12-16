@@ -442,55 +442,40 @@ func TestOnlyTheWordConfirmsDeletion(t *testing.T) {
 // The farewell list is the only copy of the data once Forget runs, so it has to
 // be complete and correctly escaped.
 func TestFarewellListIsCompleteAndEscaped(t *testing.T) {
-	items := []storage.Subscription{
-		{Name: "Simon & Garfunkel"},
-		{Name: "あいміみょん"},
-		{Name: "<script>"},
+	got := farewellMessages([]storage.Subscription{
+		{Name: "Simon & Garfunkel"}, {Name: "あいміみょん"}, {Name: "<script>"},
+	})
+	if len(got) != 1 {
+		t.Fatalf("a short list took %d messages, want 1", len(got))
 	}
-
-	got := farewellList(items, len(items))
-
-	for i, item := range items {
-		if !strings.Contains(got, fmt.Sprintf("%d. ", i+1)) {
-			t.Errorf("position %d is missing:\n%s", i+1, got)
+	for _, want := range []string{"— 3:", "1. Simon &amp; Garfunkel\n", "2. あいміみょん\n", "3. &lt;script&gt;\n"} {
+		if !strings.Contains(got[0], want) {
+			t.Errorf("missing %q in:\n%s", want, got[0])
 		}
-		_ = item
-	}
-	if !strings.Contains(got, "Simon &amp; Garfunkel") {
-		t.Errorf("an ampersand reached the message unescaped:\n%s", got)
-	}
-	if strings.Contains(got, "<script>") {
-		t.Errorf("markup reached the message unescaped:\n%s", got)
-	}
-	if !strings.Contains(got, "あいміみょん") {
-		t.Errorf("a non-Latin name was lost:\n%s", got)
 	}
 }
 
-// A truncated list must say so. Handing somebody an incomplete list that looks
-// complete is worse than handing them nothing.
-func TestFarewellListAdmitsTruncation(t *testing.T) {
-	items := make([]storage.Subscription, 3)
+// One message holds about two hundred names. Past that Telegram rejected the
+// list, and since nothing is deleted until the list is delivered, /stop could
+// not be completed at all.
+func TestLongFarewellListIsSplitNotCut(t *testing.T) {
+	items := make([]storage.Subscription, 1000)
 	for i := range items {
-		items[i] = storage.Subscription{Name: fmt.Sprintf("Artist %d", i+1)}
+		items[i].Name = fmt.Sprintf("🎸 Some Fairly Long Artist Name & Friends %d", i+1)
 	}
+	items[500].Name = strings.Repeat("&", 5000)
 
-	got := farewellList(items, 250)
-
-	if !strings.Contains(got, "250") {
-		t.Errorf("the real total is missing:\n%s", got)
+	messages := farewellMessages(items)
+	for i, m := range messages {
+		if n := telegramLen(m); n > 4096 {
+			t.Errorf("message %d is %d characters, over Telegram's limit", i+1, n)
+		}
 	}
-	if !strings.Contains(got, "247") {
-		t.Errorf("the remainder is not mentioned:\n%s", got)
-	}
-}
-
-// No truncation notice when nothing was truncated.
-func TestFarewellListSaysNothingExtraWhenComplete(t *testing.T) {
-	got := farewellList([]storage.Subscription{{Name: "Only One"}}, 1)
-
-	if strings.Contains(got, "та ще") {
-		t.Errorf("a complete list claims to be truncated:\n%s", got)
+	all := strings.Join(messages, "")
+	for i := range items {
+		if !strings.Contains(all, fmt.Sprintf("\n%d. ", i+1)) {
+			t.Fatalf("subscription %d is missing", i+1)
+		}
 	}
 }
 

@@ -706,7 +706,7 @@ func TestQueueCatchUpGivesALateSubscriberARow(t *testing.T) {
 
 	releases := storage.NewReleases(tx)
 
-	queued, err := releases.QueueCatchUp(ctx, lateChat, group)
+	queued, err := releases.QueueCatchUp(ctx, lateChat, group, mbid)
 	if err != nil {
 		t.Fatalf("queue catch-up: %v", err)
 	}
@@ -725,7 +725,7 @@ func TestQueueCatchUpGivesALateSubscriberARow(t *testing.T) {
 	}
 
 	// Idempotent: pressing Subscribe twice must not send the release twice.
-	again, err := releases.QueueCatchUp(ctx, lateChat, group)
+	again, err := releases.QueueCatchUp(ctx, lateChat, group, mbid)
 	if err != nil {
 		t.Fatalf("second queue: %v", err)
 	}
@@ -741,11 +741,147 @@ func TestQueueCatchUpDoesNotDuplicateAnExistingNotification(t *testing.T) {
 	f := outboxFixtures(ctx, t, tx, -999000134,
 		"aaaa1111-0000-4000-8000-000000000134", "bbbb1111-0000-4000-8000-000000000134")
 
-	queued, err := storage.NewReleases(tx).QueueCatchUp(ctx, f.chatID, f.group)
+	queued, err := storage.NewReleases(tx).QueueCatchUp(ctx, f.chatID, f.group, f.artist)
 	if err != nil {
 		t.Fatalf("queue catch-up: %v", err)
 	}
 	if queued {
 		t.Fatal("queued a second notification for a release this user already has")
+	}
+}
+
+// The subscribe button is answered before the catch-up runs, so the person can
+// have unsubscribed by then.
+func TestQueueCatchUpNeedsALiveSubscription(t *testing.T) {
+	ctx, tx := testTx(t)
+	f := outboxFixtures(ctx, t, tx, -999000135,
+		"aaaa1111-0000-4000-8000-000000000135", "bbbb1111-0000-4000-8000-000000000135")
+	for _, q := range []string{
+		`DELETE FROM notifications WHERE user_id = $1`,
+		`DELETE FROM subscriptions WHERE user_id = $1`,
+	} {
+		if _, err := tx.Exec(ctx, q, f.userID); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+
+	queued, err := storage.NewReleases(tx).QueueCatchUp(ctx, f.chatID, f.group, f.artist)
+	if err != nil {
+		t.Fatalf("queue catch-up: %v", err)
+	}
+	if queued {
+		t.Fatal("queued a release for somebody who is no longer subscribed")
+	}
+}
+
+// Rows behind a 429 were never sent, so they must not pay for it: six long
+// lockouts would otherwise fail notifications nobody ever tried to deliver.
+func TestUnclaimReturnsTheAttempt(t *testing.T) {
+	ctx, tx := testTx(t)
+	f := outboxFixtures(ctx, t, tx, -999000136,
+		"aaaa1111-0000-4000-8000-000000000136", "bbbb1111-0000-4000-8000-000000000136")
+	outbox := storage.NewNotifications(tx, 5*time.Minute, 5)
+
+	if _, err := outbox.Claim(ctx, outboxLimit); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := outbox.Unclaim(ctx, []int64{f.notifID}, 30*time.Second); err != nil {
+		t.Fatalf("unclaim: %v", err)
+	}
+
+	state, attempts, _ := notifState(ctx, t, tx, f.notifID)
+	if state != "pending" || attempts != 0 {
+		t.Fatalf("state = %s, attempts = %d, want pending and 0", state, attempts)
+	}
+	if due := dueIn(ctx, t, tx, f.notifID); due < 25*time.Second || due > 35*time.Second {
+		t.Fatalf("due in %v, want about 30s", due)
+	}
+}
+
+// A recipient dropped earlier in the batch has had their rows skipped already;
+// giving the batch back must not bring them to life.
+func TestUnclaimLeavesSettledRowsAlone(t *testing.T) {
+	ctx, tx := testTx(t)
+	f := outboxFixtures(ctx, t, tx, -999000137,
+		"aaaa1111-0000-4000-8000-000000000137", "bbbb1111-0000-4000-8000-000000000137")
+	outbox := storage.NewNotifications(tx, 5*time.Minute, 5)
+
+	if _, err := outbox.Claim(ctx, outboxLimit); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if err := outbox.DropRecipient(ctx, f.userID, "blocked"); err != nil {
+		t.Fatalf("drop: %v", err)
+	}
+	if err := outbox.Unclaim(ctx, []int64{f.notifID}, 0); err != nil {
+		t.Fatalf("unclaim: %v", err)
+	}
+	if state, attempts, _ := notifState(ctx, t, tx, f.notifID); state != "skipped" || attempts != 1 {
+		t.Fatalf("state = %s, attempts = %d, want skipped and 1", state, attempts)
+	}
+}
+
+// A joint release has to reach the followers of everybody on it, once each, and
+// tell each of them about the artist they follow. It used to reach only the
+// followers of the artist it was filed under; the group is recorded once, so
+// the others never heard of it at all.
+func TestCollaborationReachesEveryCreditedArtistsFollowers(t *testing.T) {
+	ctx, tx := testTx(t)
+	const (
+		main  = "aaaa1111-0000-4000-8000-000000000138"
+		guest = "aaaa1111-0000-4000-8000-000000000139"
+		group = "bbbb1111-0000-4000-8000-000000000138"
+	)
+	for mbid, name := range map[string]string{main: "Main", guest: "Guest"} {
+		if _, err := tx.Exec(ctx, `INSERT INTO artists (mbid, name) VALUES ($1, $2)`, mbid, name); err != nil {
+			t.Fatalf("insert artist: %v", err)
+		}
+	}
+	want := map[int64]string{-999000138: "Main", -999000139: "Guest", -999000140: "Main"}
+	follows := map[int64][]string{-999000138: {main}, -999000139: {guest}, -999000140: {guest, main}}
+	for chat, artists := range follows {
+		var user int64
+		if err := tx.QueryRow(ctx,
+			`INSERT INTO users (telegram_chat_id) VALUES ($1) RETURNING id`, chat).Scan(&user); err != nil {
+			t.Fatalf("insert user: %v", err)
+		}
+		for _, a := range artists {
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO subscriptions (user_id, artist_mbid, source) VALUES ($1, $2, 'bot')`, user, a); err != nil {
+				t.Fatalf("subscribe: %v", err)
+			}
+		}
+	}
+
+	out, err := storage.NewReleases(tx).Record(ctx, storage.NewRelease{
+		ReleaseGroupMBID: group, ArtistMBID: main,
+		// The feed is not ours: an id that is not a UUID must not cost the rest.
+		CreditedMBIDs: []string{main, "not-a-uuid", guest},
+		Title:         "Together", PrimaryType: "Single",
+		ReleaseDate: time.Date(2026, 8, 29, 0, 0, 0, 0, time.UTC),
+	}, true)
+	if err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	if out.Notified != 3 {
+		t.Fatalf("notified %d people, want 3", out.Notified)
+	}
+
+	batch, err := storage.NewNotifications(tx, 5*time.Minute, 5).Claim(ctx, 1000)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	got := map[int64]string{}
+	for i := range batch {
+		if batch[i].ReleaseGroupMBID == group {
+			if prev, dup := got[batch[i].ChatID]; dup {
+				t.Errorf("chat %d got two rows: %s and %s", batch[i].ChatID, prev, batch[i].ArtistName)
+			}
+			got[batch[i].ChatID] = batch[i].ArtistName
+		}
+	}
+	for chat, name := range want {
+		if got[chat] != name {
+			t.Errorf("chat %d hears about %q, want %q", chat, got[chat], name)
+		}
 	}
 }

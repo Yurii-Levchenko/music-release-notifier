@@ -2,7 +2,6 @@ package telegram
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -13,8 +12,6 @@ import (
 	"github.com/mymmrac/telego"
 
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/metrics"
-
-	"github.com/Yurii-Levchenko/music-release-notifier/internal/notify"
 
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/storage"
 )
@@ -56,6 +53,10 @@ type Bot struct {
 	// linking is optional; nil means extension linking is unavailable, and the
 	// bot says so rather than accepting a code it cannot redeem.
 	linking LinkRedeemer
+
+	// followUps carries slow work that nobody is waiting for out of the update
+	// loop. Nil until poll starts its worker; runLater then runs it in place.
+	followUps chan func(context.Context)
 }
 
 // CatchUp queues anything an artist released in the last few days for a
@@ -144,6 +145,59 @@ func (b *Bot) Run(ctx context.Context) error {
 	return b.poll(ctx, b.client.api.GetUpdates)
 }
 
+const (
+	// followUpQueue is how many follow-ups can wait. Each is one subscribe, so
+	// this is far more than a person produces; past it runLater stops queueing
+	// and the loop does the work itself, which is slow but loses nothing.
+	followUpQueue = 64
+
+	// linkLookupBudget bounds the artist-link lookup, which runs before the
+	// catch-up so that its messages can carry the links. A lookup that fails is
+	// made up by the poller's backfill; the release should not wait for it.
+	linkLookupBudget = time.Minute
+)
+
+// runLater hands work to the follow-up worker.
+//
+// Updates are handled one at a time, and a subscribe used to finish with a
+// MusicBrainz lookup and a ListenBrainz download inline. With either upstream
+// slow, one person's button held everybody else's for minutes, and long enough
+// to miss the health budget and look like a dead bot.
+func (b *Bot) runLater(ctx context.Context, work func(context.Context)) {
+	select {
+	case b.followUps <- work:
+	default:
+		work(ctx)
+	}
+}
+
+// startFollowUps runs queued work, one at a time, until the returned stop is
+// called. One worker is enough: both upstreams are rate limited anyway. What is
+// still queued at shutdown is dropped, as the same work was when it ran inline
+// under a canceled context.
+func (b *Bot) startFollowUps(ctx context.Context) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	queue := make(chan func(context.Context), followUpQueue)
+	b.followUps = queue
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case work := <-queue:
+				work(ctx)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 // poll is the update loop. Its own rather than telego's UpdatesViaLongPolling,
 // because that one retries a failed getUpdates every 8 s, forever, behind a
 // channel that never closes — while a ticker here reported the bot alive once
@@ -165,6 +219,9 @@ func (b *Bot) poll(ctx context.Context, getUpdates getUpdatesFunc) error {
 	}
 	retry := pollRetryMin
 	var wait time.Duration
+
+	stopFollowUps := b.startFollowUps(ctx)
+	defer stopFollowUps()
 
 	for {
 		// Cancellation arrives as a channel receive, the same shape the
@@ -536,10 +593,4 @@ func parseChatID(address string) (int64, error) {
 		return 0, fmt.Errorf("telegram address %q is not a numeric chat id: %w", address, err)
 	}
 	return id, nil
-}
-
-// asDeliveryError is errors.As with a concrete target, kept here so client.go
-// does not need to import errors.
-func asDeliveryError(err error, target **notify.DeliveryError) bool {
-	return errors.As(err, target)
 }

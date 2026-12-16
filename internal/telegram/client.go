@@ -5,6 +5,7 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mymmrac/telego"
+	"github.com/mymmrac/telego/telegoapi"
 	"github.com/valyala/fasthttp"
 
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/metrics"
@@ -36,11 +38,27 @@ func NewClient(token string, log *slog.Logger) (*Client, error) {
 	// WithDiscardLogger: telego's default logger may print sensitive data, and
 	// we already have structured logging.
 	api, err := telego.NewBot(token, telego.WithDiscardLogger(),
-		telego.WithFastHTTPClient(&fasthttp.Client{DialTimeout: dialBothFamilies}))
+		telego.WithFastHTTPClient(newHTTPClient()))
 	if err != nil {
 		return nil, fmt.Errorf("create telegram bot: %w", err)
 	}
 	return &Client{api: api, log: log, metrics: metrics.Nop()}, nil
+}
+
+// newHTTPClient is the transport for every Bot API call.
+//
+// fasthttp has no timeouts unless given some, and the replies, card edits and
+// callback answers of the update loop carry no deadline of their own. One
+// connection that went quiet would have held that loop, and everybody waiting
+// behind it, for good. The read bound has to outlast a long poll, which is
+// silent for pollTimeout by design, so it is the same as the poll's own
+// deadline; callers that want less pass a context deadline.
+func newHTTPClient() *fasthttp.Client {
+	return &fasthttp.Client{
+		DialTimeout:  dialBothFamilies,
+		ReadTimeout:  pollDeadline,
+		WriteTimeout: pollDeadline,
+	}
 }
 
 // dialBothFamilies connects over IPv4 or IPv6, whichever answers. fasthttp's
@@ -179,25 +197,31 @@ func (n *Notifier) sendWithCover(ctx context.Context, chatID int64, rel notify.R
 		return nil
 	}
 
-	var de *notify.DeliveryError
-	if ok := asDeliveryError(err, &de); !ok || de.Disposition != notify.BadMessage {
+	if !isRejected(err) {
 		// Not a caption or image problem at all — a rate limit, an outage, a
 		// dead chat. That belongs to the outbox, which will retry the whole
 		// notification rather than quietly dropping the cover.
 		return err
 	}
 
-	if isCoverFetchFailure(de.Err) {
+	if isCoverFetchFailure(err) {
 		n.client.log.Warn("telegram could not fetch the cover, retrying once",
-			"release_id", rel.ID, "err", de.Err)
+			"release_id", rel.ID, "err", err)
 
 		if sleepErr := sleepCtx(ctx, coverFetchRetryDelay); sleepErr != nil {
 			return sleepErr
 		}
 
-		if retryErr := n.client.SendPhotoHTML(ctx, chatID, rel.CoverURL, body); retryErr == nil {
+		retryErr := n.client.SendPhotoHTML(ctx, chatID, rel.CoverURL, body)
+		if retryErr == nil {
 			n.client.metrics.CoverSends.WithLabelValues("retried_ok").Inc()
 			return nil
+		}
+		if !isRejected(retryErr) {
+			// The second try failed for a different reason. Sending text now
+			// would walk into the same rate limit, or repeat a message that a
+			// timed-out request may already have delivered.
+			return retryErr
 		}
 		n.client.log.Warn("cover still unavailable on the second try, sending text",
 			"release_id", rel.ID)
@@ -207,6 +231,19 @@ func (n *Notifier) sendWithCover(ctx context.Context, chatID int64, rel notify.R
 	// be lost over a missing picture.
 	n.client.metrics.CoverSends.WithLabelValues("degraded_to_text").Inc()
 	return n.client.SendHTML(ctx, chatID, body)
+}
+
+// isRejected reports whether Telegram refused this particular message, so that
+// the same release without its picture is worth sending.
+//
+// Any 400 that is not about the chat itself, rather than a list of known photo
+// errors: the list is Telegram's to extend (WEBPAGE_CURL_FAILED,
+// IMAGE_PROCESS_FAILED, PHOTO_INVALID_DIMENSIONS…), and one missing from it was
+// retried with the same broken picture until the notification was given up on.
+// A 400 was certainly not delivered, so the text cannot be a duplicate.
+func isRejected(err error) bool {
+	var apiErr *telegoapi.Error
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == 400 && !IsUserGone(err)
 }
 
 // isCoverFetchFailure reports whether Telegram failed to *download* the image,
@@ -236,8 +273,6 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// formatRelease builds the message body. Every value that came from an external
-// API is escaped — artist and album titles routinely contain &, < and >.
 // maxTitleRunes bounds the release title in a notification.
 //
 // A photo caption is limited to 1024 characters and a message to 4096, and
@@ -249,6 +284,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // 180 runes is well inside both and already longer than anyone reads in a chat.
 const maxTitleRunes = 180
 
+// formatRelease builds the message body. Every value that came from an external
+// API is escaped — artist and album titles routinely contain &, < and >.
 func formatRelease(rel notify.Release, now time.Time) string {
 	var b strings.Builder
 	b.WriteString("🎵 <b>")

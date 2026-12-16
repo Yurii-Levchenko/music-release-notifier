@@ -144,7 +144,8 @@ drop the one message whose subject is that messages are not arriving.
 Severity says what you have to do, not how bad it sounds: `critical` means
 people are not being notified right now and it will not heal on its own
 (repeats hourly); `warning` is a today problem (repeats once a day). Every
-firing message ends with the line that mutes it:
+firing message ends with the command that mutes it, spelled out for the server,
+which has no `make`. Locally there is a shorthand:
 
 ```bash
 make silence ALERT=BackupStale FOR=24h
@@ -152,7 +153,7 @@ make silences
 make unsilence ID=<id>
 ```
 
-The server has no `make`; there the same thing is spelled out:
+On the server:
 
 ```bash
 docker compose exec -T -e ACTION=add -e ALERT=BackupStale -e FOR=24h -e REASON="on it" alertmanager sh /etc/alertmanager/silence.sh

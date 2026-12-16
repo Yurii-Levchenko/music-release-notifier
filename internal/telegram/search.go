@@ -67,6 +67,12 @@ type SearchCache interface {
 	HashQuery(query string) string
 }
 
+// searchBudget bounds one live search, retries included. The client's own
+// bound is five attempts with a deadline each, which can add up to minutes —
+// and updates are handled one at a time, so everybody else waits them out too.
+// Past this the stale cache, or an apology, is the better answer.
+const searchBudget = 45 * time.Second
+
 // handleSearch answers a name with a browsable card of candidates.
 func (b *Bot) handleSearch(ctx context.Context, chatID int64, query string, log *slog.Logger) {
 	query = strings.TrimSpace(query)
@@ -179,7 +185,9 @@ func (b *Bot) fromCache(ctx context.Context, query string, log *slog.Logger) ([]
 func (b *Bot) fetchOrStale(ctx context.Context, query string, log *slog.Logger) (
 	artists []musicbrainz.Artist, hash string, stale bool, err error,
 ) {
-	artists, err = b.search.SearchArtist(ctx, query, searchLimit)
+	searchCtx, cancel := context.WithTimeout(ctx, searchBudget)
+	defer cancel()
+	artists, err = b.search.SearchArtist(searchCtx, query, searchLimit)
 	if err == nil {
 		payload, marshalErr := json.Marshal(artists)
 		if marshalErr != nil {
@@ -329,18 +337,17 @@ func (b *Bot) handleNavigate(ctx context.Context, cq *telego.CallbackQuery, hash
 		index = len(candidates) - 1
 	}
 
+	// Before the redraw, not after: the edit is a second round trip, and the
+	// spinner would sit on the arrow for the length of it (SPEC.md C8).
+	b.answerCallback(ctx, cq.ID, "", log)
+
+	msg := callbackMessage(cq)
+	if msg == nil {
+		return
+	}
+
 	text, markup := renderCandidate(cached.Query, candidates, index, hash,
 		b.subscribed(ctx, cq.From.ID, candidates[index].MBID, log), b.now())
-
-	if cq.Message == nil {
-		b.answerCallback(ctx, cq.ID, "", log)
-		return
-	}
-	msg := cq.Message.Message()
-	if msg == nil {
-		b.answerCallback(ctx, cq.ID, "", log)
-		return
-	}
 
 	_, err = b.client.api.EditMessageText(ctx, &telego.EditMessageTextParams{
 		ChatID:      telego.ChatID{ID: msg.Chat.ID},
@@ -359,7 +366,6 @@ func (b *Bot) handleNavigate(ctx context.Context, cq *telego.CallbackQuery, hash
 			log.Warn("edit picker failed", "err", err)
 		}
 	}
-	b.answerCallback(ctx, cq.ID, "", log)
 }
 
 // answerCallback must be called for every callback query, otherwise the client
@@ -505,7 +511,10 @@ func ageAt(date string, now time.Time) (int, bool) {
 	}
 
 	age := now.Year() - born.Year()
-	if now.YearDay() < born.YearDay() {
+	// Month and day, not YearDay: after February the same date is a different
+	// day of the year in a leap year, so comparing those is off by one.
+	if now.Month() < born.Month() ||
+		(now.Month() == born.Month() && now.Day() < born.Day()) {
 		// The birthday has not happened yet this year.
 		age--
 	}

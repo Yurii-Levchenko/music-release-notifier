@@ -78,7 +78,7 @@ receivers:
         # CET then. A hardcoded "+2" would be correct today and silently wrong
         # for five months of the year.
         #
-        # An unrecognised TZ falls back to UTC, and the line then reads
+        # An unrecognized TZ falls back to UTC, and the line then reads
         # "15:38 UTC (15:38 UTC)" — redundant, but it never claims a local time
         # it did not compute. Verified, because a silent fallback that invented
         # a plausible-looking wrong hour would be far worse than an ugly one.
@@ -88,6 +88,9 @@ receivers:
         # different days — verified: 23:30 UTC Tue 15 Sep renders as 01:30 Wed
         # 16 Sep local. That is the case where a single shared date would be
         # wrong for one of the two times.
+        #
+        # The mute line is spelled out because it is copied into a shell on the
+        # server, which has no make.
         message: |-
           {{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }} — {{ .Alerts | len }} alert(s)
           {{ range .Alerts }}
@@ -98,7 +101,7 @@ receivers:
           {{ . }}
           {{- end }}
           firing since {{ .StartsAt.UTC.Format "15:04 UTC, Mon 2 Jan" }} ({{ .StartsAt.Local.Format "15:04 MST, Mon 2 Jan" }})
-          mute: make silence ALERT={{ .Labels.alertname }} FOR=24h
+          mute: docker compose exec -T -e ACTION=add -e ALERT={{ .Labels.alertname }} -e FOR=24h -e REASON=acknowledged alertmanager sh /etc/alertmanager/silence.sh
           {{- else }}
           {{ .Labels.alertname }} recovered
           was firing {{ .StartsAt.UTC.Format "15:04" }} → {{ .EndsAt.UTC.Format "15:04 UTC, Mon 2 Jan" }} ({{ .StartsAt.Local.Format "15:04" }} → {{ .EndsAt.Local.Format "15:04 MST, Mon 2 Jan" }})

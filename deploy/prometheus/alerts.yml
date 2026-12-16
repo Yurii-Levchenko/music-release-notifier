@@ -128,12 +128,10 @@ groups:
             7-day window means nothing is lost if polling resumes this week.
 
       - alert: BackupStale
-        # 48 hours, where the poller gets 25, and the gap is a consequence of a
-        # decision rather than a guess: there is no VPS yet (Q-OPEN-4, deferred
-        # 15.09.2026), so this runs on a laptop that sleeps overnight and is
-        # shut at weekends. A 26-hour threshold would fire every Monday, and an
-        # alert that is wrong every Monday is an alert nobody reads by March.
-        # Tighten it to 26h the day this moves to a machine that stays on.
+        # 26 hours: one daily backup missed, with room for a slow one. It was 48
+        # while this ran on a laptop that slept overnight and was shut at
+        # weekends; the server has been on around the clock since 01.11.2026, so
+        # a late backup is now a failed one.
         #
         # absent() is the half that matters most. A missing metric means the
         # directory could not be read or BACKUP_DIR was never set — and "there
@@ -144,13 +142,13 @@ groups:
         # Warning: nothing is lost while it fires, only exposed. A daily repeat
         # is enough to get it fixed; an hourly one was enough to get it ignored.
         expr: >-
-          (time() - releaseradar_backup_last_success_timestamp_seconds > 172800)
+          (time() - releaseradar_backup_last_success_timestamp_seconds > 93600)
           or (absent(releaseradar_backup_last_success_timestamp_seconds) and on() up{job="releaseradar"} == 1)
         for: 30m
         labels:
           severity: warning
         annotations:
-          summary: No verified database backup in over 48 hours
+          summary: No verified database backup in over 26 hours
           description: >-
             Every subscription, artist and release lives in one Postgres volume
             on one machine. Check `docker compose logs backup`.

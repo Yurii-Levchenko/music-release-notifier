@@ -6,6 +6,8 @@ import (
 	"html"
 	"log/slog"
 	"strings"
+	"time"
+	"unicode/utf16"
 
 	"github.com/mymmrac/telego"
 
@@ -94,18 +96,21 @@ func (b *Bot) handleSubscribe(ctx context.Context, cq *telego.CallbackQuery, has
 	}
 	b.refreshCard(ctx, cq, query, candidates, index, hash, true, log)
 
-	// Deliberately after the card is updated. The lookup is rate limited to
-	// one request a second and shared with search, so doing it first would
-	// make the button feel slow for something the user cannot see yet.
-	b.ensureArtistLinks(ctx, artist.MBID, log)
+	// After the card is updated, and off the update loop: both lookups depend on
+	// somebody else's server, and nobody is looking at a spinner for them.
+	b.runLater(ctx, func(ctx context.Context) {
+		lookupCtx, cancel := context.WithTimeout(ctx, linkLookupBudget)
+		b.ensureArtistLinks(lookupCtx, artist.MBID, log)
+		cancel()
 
-	// Only on a first subscription. Pressing Subscribe again on an artist you
-	// already follow should not re-send anything, and the notification's own
-	// unique constraint would stop it anyway — but doing the lookup at all
-	// would be work for a guaranteed no-op.
-	if created {
-		b.catchUpOnRecentReleases(ctx, cq.From.ID, artist, log)
-	}
+		// Only on a first subscription. Pressing Subscribe again on an artist
+		// you already follow should not re-send anything, and the
+		// notification's own unique constraint would stop it anyway — but doing
+		// the lookup at all would be work for a guaranteed no-op.
+		if created {
+			b.catchUpOnRecentReleases(ctx, cq.From.ID, artist, log)
+		}
+	})
 }
 
 // catchUpOnRecentReleases sends anything the artist put out in the last few
@@ -199,7 +204,7 @@ func (b *Bot) handleUnsubscribeFromCard(ctx context.Context, cq *telego.Callback
 	b.refreshCard(ctx, cq, query, candidates, index, hash, false, log)
 }
 
-// handleUnsubscribeFromList is a numbered button under /list.
+// handleUnsubscribeByMBID is a numbered button under /list.
 func (b *Bot) handleUnsubscribeByMBID(ctx context.Context, cq *telego.CallbackQuery, mbid string, log *slog.Logger) {
 	removed, err := b.subs.Unsubscribe(ctx, cq.From.ID, mbid)
 	if err != nil {
@@ -219,7 +224,7 @@ func (b *Bot) handleUnsubscribeByMBID(ctx context.Context, cq *telego.CallbackQu
 	b.renderList(ctx, cq, 0, log)
 }
 
-// handleListCommand answers /list.
+// handleList answers /list.
 func (b *Bot) handleList(ctx context.Context, chatID int64, log *slog.Logger) {
 	items, total, err := b.subs.List(ctx, chatID, listPageSize, 0)
 	if err != nil {
@@ -316,14 +321,6 @@ func (b *Bot) renderListWith(
 	}
 }
 
-// renderList builds the list body and the grid of numbered unsubscribe buttons.
-//
-// Numbers rather than names on the buttons: an artist name would either be
-// truncated to uselessness or make one button per row, and the number maps
-// straight to the line above it.
-
-// handleStop asks before deleting. /stop removes everything and cannot be
-// undone, so a single mistyped character should not cost someone their list.
 // stopWord is what somebody has to type to delete everything.
 //
 // A typed word rather than a button, because the two are not equally safe for
@@ -339,17 +336,27 @@ func (b *Bot) renderListWith(
 // make somebody who genuinely means it try three times.
 const stopWord = "DELETE"
 
-// maxFarewellList bounds the list handed back before deletion. Well inside
-// Telegram's 4096-character limit for any plausible number of subscriptions.
-const maxFarewellList = 200
+const (
+	// farewellBatch is how many subscriptions are read at a time for the list
+	// handed back before deletion.
+	farewellBatch = 200
+
+	// maxMessageLen is Telegram's limit for one message. It applies after the
+	// markup is parsed, so counting the escaped text only errs on the safe side.
+	maxMessageLen = 4096
+
+	// maxFarewellName keeps one absurd name from outgrowing a message by
+	// itself. Escaping can make it five times longer, and that still fits.
+	maxFarewellName = 300
+)
 
 // isStopConfirmation reports whether the argument to /stop is the word.
 func isStopConfirmation(args string) bool {
 	return strings.EqualFold(strings.TrimSpace(args), stopWord)
 }
 
-// handleStop explains what deletion costs. It never deletes: that needs the
-// word.
+// handleStop asks before deleting. /stop removes everything and cannot be
+// undone, so without the word it only explains what deletion costs.
 func (b *Bot) handleStop(ctx context.Context, chatID int64, args string, log *slog.Logger) {
 	if isStopConfirmation(args) {
 		b.deleteEverything(ctx, chatID, log)
@@ -387,15 +394,15 @@ func (b *Bot) handleStop(ctx context.Context, chatID int64, args string, log *sl
 // only way to make a mistake recoverable is to give somebody what they need to
 // rebuild it before it is gone. If the send fails, nothing is deleted.
 func (b *Bot) deleteEverything(ctx context.Context, chatID int64, log *slog.Logger) {
-	items, total, err := b.subs.List(ctx, chatID, maxFarewellList, 0)
+	items, err := b.allSubscriptions(ctx, chatID)
 	if err != nil {
 		log.Error("list subscriptions before deletion failed", "err", err)
 		b.reply(ctx, chatID, "Не вдалося прочитати твої дані. Нічого не видалено.", log)
 		return
 	}
 
-	if total > 0 {
-		if !b.sendFarewellList(ctx, chatID, items, total, log) {
+	if len(items) > 0 {
+		if !b.sendFarewellList(ctx, chatID, items, log) {
 			// Deliberately fatal to the deletion. Deleting after failing to
 			// hand back the list would remove the one thing that made the
 			// action recoverable.
@@ -411,40 +418,82 @@ func (b *Bot) deleteEverything(ctx context.Context, chatID int64, log *slog.Logg
 		return
 	}
 
-	log.Info("user data deleted", "existed", existed, "subscriptions", total)
+	log.Info("user data deleted", "existed", existed, "subscriptions", len(items))
 	b.reply(ctx, chatID,
 		"Усі твої дані видалені.\n\nЯкщо захочеш повернутись — просто напиши /start.", log)
 }
 
-// sendFarewellList sends the subscriptions as plain text, reporting success.
+// allSubscriptions reads the whole list, a batch at a time.
+func (b *Bot) allSubscriptions(ctx context.Context, chatID int64) ([]storage.Subscription, error) {
+	var all []storage.Subscription
+	for {
+		items, total, err := b.subs.List(ctx, chatID, farewellBatch, len(all))
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, items...)
+		if len(items) == 0 || len(all) >= total {
+			return all, nil
+		}
+	}
+}
+
+// sendFarewellList sends every subscription as plain text, reporting whether
+// all of it arrived.
 func (b *Bot) sendFarewellList(ctx context.Context, chatID int64,
-	items []storage.Subscription, total int, log *slog.Logger,
+	items []storage.Subscription, log *slog.Logger,
 ) bool {
-	if err := b.client.SendHTML(ctx, chatID, farewellList(items, total)); err != nil {
-		log.Error("could not send the farewell list", "err", err)
-		return false
+	for i, text := range farewellMessages(items) {
+		if i > 0 {
+			// Telegram's one message a second per chat (SPEC C3). A 429 here
+			// would refuse the deletion over our own haste.
+			if err := sleepCtx(ctx, time.Second); err != nil {
+				return false
+			}
+		}
+		if err := b.client.SendHTML(ctx, chatID, text); err != nil {
+			log.Error("could not send the farewell list", "part", i+1, "err", err)
+			return false
+		}
 	}
 	return true
 }
 
-// farewellList renders the subscriptions handed back before deletion.
+// farewellMessages renders the subscriptions handed back before deletion,
+// split so that each part fits in a message.
 //
 // Separate from the send so it can be tested. Once Forget runs this text is the
 // only copy of the data, and getting it wrong is not something a later message
-// can fix.
-func farewellList(items []storage.Subscription, total int) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "Твої підписки перед видаленням — %d:\n\n", total)
+// can fix. It used to be one message of at most 200 names: a long enough list
+// was rejected by Telegram, which made deletion impossible, and a longer one
+// was cut short.
+func farewellMessages(items []storage.Subscription) []string {
+	var (
+		out  []string
+		part strings.Builder
+		size int
+	)
+	write := func(s string) {
+		part.WriteString(s)
+		size += telegramLen(s)
+	}
+
+	write(fmt.Sprintf("Твої підписки перед видаленням — %d:\n\n", len(items)))
 	for i, item := range items {
-		fmt.Fprintf(&sb, "%d. %s\n", i+1, html.EscapeString(item.Name))
+		line := fmt.Sprintf("%d. %s\n", i+1,
+			html.EscapeString(trimRunes(item.Name, maxFarewellName)))
+		if size+telegramLen(line) > maxMessageLen {
+			out = append(out, part.String())
+			part.Reset()
+			size = 0
+		}
+		write(line)
 	}
-	if total > len(items) {
-		// The cap is generous, but saying nothing about the remainder would
-		// hand somebody an incomplete list that looks complete.
-		fmt.Fprintf(&sb, "\n…та ще %d.", total-len(items))
-	}
-	return sb.String()
+	return append(out, part.String())
 }
+
+// telegramLen is a length in UTF-16 code units, which is how Telegram counts.
+func telegramLen(s string) int { return len(utf16.Encode([]rune(s))) }
 
 // handleStopConfirm answers the buttons an older version of /stop drew.
 //

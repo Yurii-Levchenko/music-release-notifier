@@ -34,6 +34,14 @@ func (f *fakeFeed) FreshReleases(_ context.Context, days int) ([]listenbrainz.Re
 	return f.releases, f.err
 }
 
+// strangersFeed is a healthy feed with nothing for anybody here. Not an empty
+// one: that counts as a failure.
+func strangersFeed() *fakeFeed {
+	return &fakeFeed{releases: []listenbrainz.Release{
+		release("rg-stranger", "Album", []string{stranger}, yesterday()),
+	}}
+}
+
 type recorded struct {
 	rel    storage.NewRelease
 	notify bool
@@ -356,7 +364,7 @@ func TestPollContinuesAfterAWriteFailure(t *testing.T) {
 // The window is what makes overlapping polls safe and late MusicBrainz entries
 // visible (SPEC.md C24c, D15). Narrowing it silently loses releases.
 func TestPollUsesTheSevenDayWindow(t *testing.T) {
-	feed := &fakeFeed{}
+	feed := strangersFeed()
 	store := &fakeStore{tracked: map[string]struct{}{tracked1: {}}, stateFound: true, state: storage.PollState{LastOKAt: fixedNow.Add(-24 * time.Hour)}}
 
 	if _, err := testPoller(feed, store).PollOnce(context.Background()); err != nil {
@@ -372,7 +380,7 @@ func TestPollUsesTheSevenDayWindow(t *testing.T) {
 func TestPollRecordsStateOnSuccessAndFailure(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		store := &fakeStore{tracked: map[string]struct{}{tracked1: {}}, stateFound: true, state: storage.PollState{LastOKAt: fixedNow.Add(-24 * time.Hour)}}
-		if _, err := testPoller(&fakeFeed{}, store).PollOnce(context.Background()); err != nil {
+		if _, err := testPoller(strangersFeed(), store).PollOnce(context.Background()); err != nil {
 			t.Fatalf("PollOnce: %v", err)
 		}
 		if store.pollCalls != 1 || store.pollErrs[0] != nil {
@@ -685,7 +693,7 @@ func janitorStore() *fakeStore {
 // schedule without a timer of their own.
 func TestPollRunsTheJanitor(t *testing.T) {
 	j := &fakeJanitor{}
-	p := testPoller(&fakeFeed{}, janitorStore()).WithJanitor(j)
+	p := testPoller(strangersFeed(), janitorStore()).WithJanitor(j)
 
 	if _, err := p.PollOnce(context.Background()); err != nil {
 		t.Fatalf("PollOnce: %v", err)
@@ -699,7 +707,7 @@ func TestPollRunsTheJanitor(t *testing.T) {
 // delete must not cancel the other: they touch different tables.
 func TestJanitorFailureNeitherFailsThePollNorSkipsTheOtherDelete(t *testing.T) {
 	j := &fakeJanitor{evictErr: errors.New("canceling statement due to statement timeout")}
-	p := testPoller(&fakeFeed{}, janitorStore()).WithJanitor(j)
+	p := testPoller(strangersFeed(), janitorStore()).WithJanitor(j)
 
 	if _, err := p.PollOnce(context.Background()); err != nil {
 		t.Fatalf("a failed eviction failed the poll: %v", err)
@@ -721,5 +729,39 @@ func TestJanitorRunsAfterAFailedPoll(t *testing.T) {
 	if j.evictCalls != 1 || j.tokenCalls != 1 {
 		t.Fatalf("janitor ran evict=%d tokens=%d times after a failed poll, want once each",
 			j.evictCalls, j.tokenCalls)
+	}
+}
+
+// Everybody credited travels with the release, or the fan-out cannot reach the
+// followers of anybody but the artist it is filed under.
+func TestPollPassesEveryCreditedArtist(t *testing.T) {
+	feed := &fakeFeed{releases: []listenbrainz.Release{
+		release("rg-joint", "Single", []string{tracked1, tracked2}, yesterday()),
+	}}
+	store := &fakeStore{
+		tracked:    map[string]struct{}{tracked1: {}, tracked2: {}},
+		stateFound: true, state: storage.PollState{LastOKAt: fixedNow.Add(-24 * time.Hour)},
+	}
+	if _, err := testPoller(feed, store).PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if len(store.records) != 1 {
+		t.Fatalf("recorded %d releases, want 1", len(store.records))
+	}
+	if got := store.records[0].rel.CreditedMBIDs; len(got) != 2 || got[0] != tracked1 || got[1] != tracked2 {
+		t.Fatalf("credited = %v, want both artists", got)
+	}
+}
+
+// The feed covers all of MusicBrainz; an empty week is a broken answer. Counted
+// as a success it would also end the first-run seeding without a baseline.
+func TestEmptyFeedIsAFailedPoll(t *testing.T) {
+	store := &fakeStore{tracked: map[string]struct{}{tracked1: {}}}
+
+	if _, err := testPoller(&fakeFeed{}, store).PollOnce(context.Background()); !errors.Is(err, errEmptyFeed) {
+		t.Fatalf("err = %v, want errEmptyFeed", err)
+	}
+	if len(store.pollErrs) != 1 || store.pollErrs[0] == nil {
+		t.Fatalf("recorded poll outcomes = %v, want one failure", store.pollErrs)
 	}
 }
