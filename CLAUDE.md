@@ -221,8 +221,8 @@ docker compose exec -T db psql -U releaseradar -d releaseradar -c "SELECT * FROM
   самої бази: `docker compose up -d --wait db`.
 - На Mac Go новіший за 1.26, і запінений `golangci-lint` падає з `export data
   version … is greater than maximum supported`. Запускати з тулчейном модуля:
-  `GOTOOLCHAIN=go1.26.11 golangci-lint run`.
-- Windows 11, PowerShell (є і Bash). Go 1.26.11 (go.mod з 11.11), Docker 28.3.2, compose v2.39.1.
+  `GOTOOLCHAIN=go1.26.12 golangci-lint run`.
+- Windows 11, PowerShell (є і Bash). Go 1.26.12 (go.mod з 16.12), Docker 28.3.2, compose v2.39.1.
 - **Порт 5432 зайнятий нативним Windows-сервісом PostgreSQL.** Контейнер БД
   замаплений на **5433** на хості. `localhost:5432` веде в чужий Postgres —
   не в наш. Усередині compose-мережі app звертається до `db:5432` як звичайно.
