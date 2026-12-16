@@ -214,6 +214,14 @@ docker compose exec -T db psql -U releaseradar -d releaseradar -c "SELECT * FROM
 
 ## Робоче середовище
 
+- **Бойовий бот живе на сервері Google Cloud** (README → «Deploying»), не на
+  ноутбуці. **Ніколи не запускай застосунок локально з бойовим
+  `TELEGRAM_BOT_TOKEN`**: два екземпляри конфліктують (Telegram 409) і шлють
+  дублі. Для розробки — тестовий бот і `HEARTBEAT_DISABLED=1`; для тестів досить
+  самої бази: `docker compose up -d --wait db`.
+- На Mac Go новіший за 1.26, і запінений `golangci-lint` падає з `export data
+  version … is greater than maximum supported`. Запускати з тулчейном модуля:
+  `GOTOOLCHAIN=go1.26.11 golangci-lint run`.
 - Windows 11, PowerShell (є і Bash). Go 1.26.11 (go.mod з 11.11), Docker 28.3.2, compose v2.39.1.
 - **Порт 5432 зайнятий нативним Windows-сервісом PostgreSQL.** Контейнер БД
   замаплений на **5433** на хості. `localhost:5432` веде в чужий Postgres —
@@ -240,8 +248,8 @@ docker inspect music_release_notifier-app-1 --format '{{.State.ExitCode}} {{.Sta
 ```
 
 Exit 255 з `Bind for 0.0.0.0:PORT failed: port is already allocated` — це воно.
-Лікується `docker compose up -d`. Постійне рішення — моніторинг (етап S6):
-зараз падіння абсолютно мовчазне.
+Лікується `docker compose up -d`. Падіння вже не мовчазне: healthchecks.io
+помічає тишу за ~10–15 хв, а `AppDown` — за 3 хв, якщо живий Prometheus.
 - Spicetify 2.44.0, Spotify 1.2.96.518.
 - Extensions лежать у `%APPDATA%\spicetify\Extensions\` (**Roaming**, не Local —
   Local це каталог бінарника).
