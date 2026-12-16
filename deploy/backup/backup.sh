@@ -159,7 +159,7 @@ newest_age() {
 
 # Waits, up to DB_WAIT, for the server to accept connections. On every boot
 # of the machine Docker restarts db and backup at the same moment: depends_on
-# is honoured by `compose up`, not by the daemon's restart policy. So the
+# is honored by `compose up`, not by the daemon's restart policy. So the
 # first attempt of every boot met "Connection refused" or "the database system
 # is starting up" — measured: every boot from 16.09 to 06.10, 20 days without
 # a dump. Not ready by the deadline is not an error here: the dump runs anyway

@@ -1,10 +1,13 @@
 package poller
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
+
+	"github.com/Yurii-Levchenko/music-release-notifier/internal/storage"
 )
 
 // A failed poll used to wait the full day. One ListenBrainz blip, or a laptop
@@ -34,5 +37,21 @@ func TestRetryNeverExceedsTheInterval(t *testing.T) {
 
 	if got := p.nextPollIn(1); got != 3*time.Minute {
 		t.Fatalf("next poll in %v, want the 3m interval", got)
+	}
+}
+
+// The retry delay used to live only in memory, while the failed attempt was
+// written down as a poll. A restart during an outage therefore waited out the
+// rest of the day.
+func TestRestartAfterAFailedPollRetriesSoon(t *testing.T) {
+	store := &fakeStore{stateFound: true, state: storage.PollState{
+		LastPolledAt: fixedNow.Add(-2 * time.Minute),
+		LastError:    "connection refused",
+	}}
+	p := New(&fakeFeed{}, store, 24*time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.now = func() time.Time { return fixedNow }
+
+	if got := p.initialDelay(context.Background()); got != 3*time.Minute {
+		t.Fatalf("initialDelay = %v, want the 3m left of the 5m retry", got)
 	}
 }

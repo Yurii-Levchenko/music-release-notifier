@@ -59,13 +59,15 @@ type Pending struct {
 
 	ReleaseID        int64
 	ReleaseGroupMBID string
-	ArtistMBID       string
-	ArtistName       string
-	Title            string
-	PrimaryType      string
-	ReleaseDate      time.Time
-	CoverURL         string
-	InfoURL          string
+	// ArtistMBID and ArtistName are the artist this recipient follows. On a
+	// collaboration that is not always the one the release is filed under.
+	ArtistMBID  string
+	ArtistName  string
+	Title       string
+	PrimaryType string
+	ReleaseDate time.Time
+	CoverURL    string
+	InfoURL     string
 
 	// Streaming links, joined from the artist. Empty when the artist was
 	// subscribed to before link lookups existed.
@@ -138,9 +140,9 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		WHERE n.id = due.id
 		  AND u.id = n.user_id
 		  AND r.id = n.release_id
-		  AND a.mbid = r.artist_mbid
+		  AND a.mbid = COALESCE(n.artist_mbid, r.artist_mbid)
 		RETURNING n.id, n.user_id, u.telegram_chat_id, n.attempts, n.kind = 'catch_up',
-		          r.id, r.release_group_mbid, r.artist_mbid, a.name, r.title, r.primary_type,
+		          r.id, r.release_group_mbid, a.mbid, a.name, r.title, r.primary_type,
 		          r.release_date, coalesce(r.cover_url, ''),
 		          coalesce(a.links->>'spotify', ''),
 		          coalesce(a.links->>'youtube', ''),
@@ -175,6 +177,32 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		return nil, fmt.Errorf("iterate claimed notifications: %w", err)
 	}
 	return out, nil
+}
+
+// Unclaim gives back rows that were claimed but never attempted, due again
+// after delay.
+//
+// Claim charges an attempt for the whole batch up front, because a worker that
+// dies mid-send cannot report anything afterwards. A batch abandoned on
+// purpose — a 429, a shutdown — can, and has to: otherwise every row behind the
+// rate-limited one loses an attempt without a single send, and a few long
+// lockouts in a row fail notifications nobody ever tried to deliver.
+//
+// Rows that are no longer pending are left alone: a recipient dropped earlier
+// in the same batch has already had theirs skipped.
+func (n *Notifications) Unclaim(ctx context.Context, ids []int64, delay time.Duration) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if _, err := n.db.Exec(ctx, `
+		UPDATE notifications
+		SET attempts = greatest(attempts - 1, 0),
+		    next_attempt_at = now() + make_interval(secs => $2)
+		WHERE id = ANY($1) AND state = 'pending'`,
+		ids, max(delay, 0).Seconds()); err != nil {
+		return fmt.Errorf("give back %d unattempted notifications: %w", len(ids), err)
+	}
+	return nil
 }
 
 // MarkSent closes a notification for good.

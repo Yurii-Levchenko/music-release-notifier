@@ -8,12 +8,10 @@ message when a new album, single or EP lands.
 
 **Go · PostgreSQL · ListenBrainz / MusicBrainz**
 
-> Status: **S0–S5 done**, S6 in progress. The bot detects releases, delivers
-> them, and reports on itself through metrics, logs, routed alerts and an
-> external dead-man's switch. What is left of S6 is configuration rather than
-> code — a healthchecks.io URL and a token for the alert bot, both in `.env` —
-> plus one deferred decision: there is no VPS, so it runs only while this
-> laptop does.
+> Status: **v1 done (S0–S6)**. The bot detects releases, delivers them, and
+> reports on itself through metrics, routed alerts and an external dead-man's
+> switch. Since 01.11.2026 it runs on a Google Cloud `e2-micro`, not on a
+> laptop — see [Deploying](#deploying). Next is the Spotify extension (S8–S10).
 
 ---
 
@@ -146,12 +144,19 @@ drop the one message whose subject is that messages are not arriving.
 Severity says what you have to do, not how bad it sounds: `critical` means
 people are not being notified right now and it will not heal on its own
 (repeats hourly); `warning` is a today problem (repeats once a day). Every
-firing message ends with the line that mutes it:
+firing message ends with the command that mutes it, spelled out for the server,
+which has no `make`. Locally there is a shorthand:
 
 ```bash
 make silence ALERT=BackupStale FOR=24h
 make silences
 make unsilence ID=<id>
+```
+
+On the server:
+
+```bash
+docker compose exec -T -e ACTION=add -e ALERT=BackupStale -e FOR=24h -e REASON="on it" alertmanager sh /etc/alertmanager/silence.sh
 ```
 
 A silence expires on its own and survives restarts, which is why it is the
@@ -209,12 +214,19 @@ front, so it accepts a dump whose tail has been overwritten. Rotation runs
 cannot be the thing that deletes the last good backup it has. And the dumps go
 to `./backups` as a bind mount rather than a named volume, because
 `docker compose down -v` removes named volumes and the entire value of a backup
-on a laptop is being able to copy it off the laptop.
+is being able to copy it off the machine it protects.
+
+That copy is not made by this repo. The container keeps the last seven dumps on
+the same disk as the database, which covers a bad migration and not a lost
+server, so something on another machine has to pull them. Here a daily job on
+the owner's Mac does: it copies new dumps over the tunnel and compares
+checksums. A dump holds every user's chat id and subscriptions, so treat the
+copies like the database itself.
 
 The schedule counts from the newest dump, not from the container's start, and a
 failed attempt is retried in five minutes (doubling up to an hour) rather than a
 day later. Both matter on a machine that reboots: Docker restarts `db` and
-`backup` at the same moment on boot — `depends_on` is honoured by
+`backup` at the same moment on boot — `depends_on` is honored by
 `compose up`, not by the daemon's restart policy — so the worker waits for
 `pg_isready` before dumping. Before this, the one attempt per boot hit a
 database that was still starting, the next attempt was a day away, and from
@@ -229,6 +241,51 @@ the directory is deleted, and a listing cannot.
 ls -lh backups/
 pg_restore --list backups/releaseradar-<stamp>.dump | head
 ```
+
+### Deploying
+
+The live bot runs on a Google Cloud `e2-micro` (1 GB of RAM, inside the free
+tier) with **no public IPv4 address**: one costs about $3.6 a month, and every
+service the bot talks to is reachable over IPv6. Two consequences shape the
+procedure. GitHub has no IPv6, so the server cannot `git pull`; and 1 GB is
+little to compile Go in next to a live database. So the image is built on a laptop and copied
+over.
+
+```bash
+docker build --platform linux/amd64 -t music_release_notifier-app:$(git rev-parse --short HEAD) .
+docker save music_release_notifier-app:$(git rev-parse --short HEAD) | gzip > app.tar.gz
+gcloud compute scp app.tar.gz <user>@<vm>:~ --zone <zone> --project <project> --tunnel-through-iap
+gcloud compute ssh <user>@<vm> --zone <zone> --project <project> --tunnel-through-iap
+```
+
+The tunnel is what makes this work from a network without IPv6. Then, on the
+server, in the checkout directory:
+
+```bash
+docker compose exec -T db sh -c 'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > ~/pre-deploy.dump
+docker tag music_release_notifier-app:latest music_release_notifier-app:prev
+gunzip -c ~/app.tar.gz | docker load
+docker tag music_release_notifier-app:<sha> music_release_notifier-app:latest
+docker compose up -d --no-build app
+curl -s localhost:8090/status
+```
+
+Rolling back is tagging `prev` as `latest` and running `up` again. That leaves
+the newer schema in place, so when a deploy carries a migration, check first
+that the old binary can live with it; otherwise restore `pre-deploy.dump` too.
+A change under `deploy/` has to be copied as well, followed by
+`docker compose restart prometheus alertmanager`.
+
+Three things differ from a laptop:
+
+- Only `prometheus` and `alertmanager` run from the observability profile.
+  Grafana, Loki and Alloy do not fit in the memory, so logs are read with
+  `docker compose logs`, and last until the container is recreated.
+- A `docker-compose.override.yml` that lives only on the server gives the
+  container network IPv6.
+- `TELEGRAM_BOT_TOKEN` there is the live one. **Never start a second copy with
+  it** — Telegram answers one of the two with 409 and people get duplicates.
+  For development, make a test bot in @BotFather and set `HEARTBEAT_DISABLED=1`.
 
 ### Tests
 
@@ -261,10 +318,10 @@ fail, keeping `go test ./...` green with no Docker running.
 | ✅ S3 | Subscriptions, `/list`, `/stop` |
 | ✅ S4 | Release detection |
 | ✅ S5 | Delivery: outbox drain, pacing, failure classification |
-| 🔄 S6 | Production: dead-man's switch ✅, metrics ✅, logs ✅, alert routing ✅, backups ✅, VPS — **v1 done** |
+| ✅ S6 | Production: dead-man's switch, metrics, logs, alert routing, backups, a server — **v1 done** |
 | ❌ S11 | Ranking by metadata completeness — **measured and dropped**: the right artist was already first in 18 of 18 real searches |
 | ⬜ S12 | Dead-letter handling for poison messages (with the v2 broker) |
-| 🔄 S8 | Linking API: `/v1/link/init`, redemption in the bot, `/v1/me`, CORS |
+| 🔄 S8 | Linking API: `/v1/link/init`, redemption in the bot, `/v1/me`, CORS — server side done, waits for the extension |
 | ⬜ S9–S10 | Extension: subscribe from Spotify, publish |
 
 ## Repo layout

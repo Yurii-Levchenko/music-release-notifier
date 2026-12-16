@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // Releases records detected releases and fans them out to subscribers.
@@ -24,11 +25,16 @@ func NewReleases(db DB) *Releases { return &Releases{db: db} }
 // NewRelease is a release the poller wants to record.
 type NewRelease struct {
 	ReleaseGroupMBID string
-	ArtistMBID       string
-	Title            string
-	PrimaryType      string // Album | Single | EP
-	ReleaseDate      time.Time
-	CoverURL         string
+	// ArtistMBID is the artist the release is filed under.
+	ArtistMBID string
+	// CreditedMBIDs is everybody credited on it, so that a collaboration
+	// reaches the followers of each of them. ArtistMBID need not be repeated
+	// here, and artists nobody follows are harmless.
+	CreditedMBIDs []string
+	Title         string
+	PrimaryType   string // Album | Single | EP
+	ReleaseDate   time.Time
+	CoverURL      string
 }
 
 // FanOut is what one recorded release produced.
@@ -124,19 +130,44 @@ func (r *Releases) Record(ctx context.Context, rel NewRelease, notify bool) (Fan
 	// blocked_at is not filtered here on purpose. A block is reversible, and the
 	// notifier skips blocked users at send time — dropping the row would mean
 	// the release is lost for good if they unblock.
+	//
+	// Everybody credited counts, not only the artist the release is filed
+	// under: the release group is recorded once, so a follower missed here is
+	// missed for good. DISTINCT ON keeps it to one row for somebody who follows
+	// several of them, about the main artist if they follow that one and
+	// otherwise the first credited one.
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO notifications (user_id, release_id)
-		SELECT s.user_id, $1
+		INSERT INTO notifications (user_id, release_id, artist_mbid)
+		SELECT DISTINCT ON (s.user_id) s.user_id, $1::bigint, s.artist_mbid
 		FROM subscriptions s
-		WHERE s.artist_mbid = $2
+		WHERE s.artist_mbid = ANY($2::uuid[])
+		ORDER BY s.user_id, array_position($2::uuid[], s.artist_mbid)
 		ON CONFLICT (user_id, release_id) DO NOTHING`,
-		out.ReleaseID, rel.ArtistMBID)
+		out.ReleaseID, creditedArtists(rel))
 	if err != nil {
 		return FanOut{}, fmt.Errorf("fan out release %s: %w", rel.ReleaseGroupMBID, err)
 	}
 	out.Notified = int(tag.RowsAffected())
 
 	return out, tx.Commit(ctx)
+}
+
+// creditedArtists lists the artists whose followers should hear about a
+// release, the one it is filed under first.
+//
+// The other ids come straight from the feed. One that is not a UUID is left
+// out: it cannot match a subscription, and passed to Postgres it would fail the
+// whole insert and lose the release for everybody else.
+func creditedArtists(rel NewRelease) []pgtype.UUID {
+	out := make([]pgtype.UUID, 0, 1+len(rel.CreditedMBIDs))
+	for _, mbid := range append([]string{rel.ArtistMBID}, rel.CreditedMBIDs...) {
+		var id pgtype.UUID
+		if err := id.Scan(mbid); err != nil {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 // DedupKey is the fallback identity for a release, used when two sources
@@ -259,15 +290,23 @@ func (r *Releases) LastSuccessfulPoll(ctx context.Context) (time.Time, bool, err
 //
 // ON CONFLICT covers the case that matters: a subscriber who already has a row
 // for this release, sent or pending, does not get a second one.
-func (r *Releases) QueueCatchUp(ctx context.Context, chatID int64, releaseGroupMBID string) (queued bool, err error) {
+//
+// artistMBID is the artist they just subscribed to, which on a collaboration
+// need not be the one the release is filed under. The subscription is checked
+// again here because the lookup runs after the button has been answered:
+// somebody who changed their mind meanwhile gets nothing.
+func (r *Releases) QueueCatchUp(
+	ctx context.Context, chatID int64, releaseGroupMBID, artistMBID string,
+) (queued bool, err error) {
 	tag, err := r.db.Exec(ctx, `
-		INSERT INTO notifications (user_id, release_id, kind)
-		SELECT u.id, rel.id, 'catch_up'
-		FROM users u, releases rel
+		INSERT INTO notifications (user_id, release_id, kind, artist_mbid)
+		SELECT u.id, rel.id, 'catch_up', s.artist_mbid
+		FROM users u
+		JOIN subscriptions s ON s.user_id = u.id AND s.artist_mbid = $3
+		JOIN releases rel ON rel.release_group_mbid = $2
 		WHERE u.telegram_chat_id = $1
-		  AND rel.release_group_mbid = $2
 		ON CONFLICT (user_id, release_id) DO NOTHING`,
-		chatID, releaseGroupMBID)
+		chatID, releaseGroupMBID, artistMBID)
 	if err != nil {
 		return false, fmt.Errorf("queue catch-up for chat %d, release group %s: %w",
 			chatID, releaseGroupMBID, err)

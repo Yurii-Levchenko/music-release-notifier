@@ -5,7 +5,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/notify"
@@ -51,9 +53,14 @@ type retryCall struct {
 	reason     string
 }
 
+type unclaimCall struct {
+	ids   []int64
+	delay time.Duration
+}
+
 type fakeQueue struct {
 	batches [][]storage.Pending
-	claims  int
+	claims  atomic.Int32
 
 	marked []int64
 	// markBudget is how much time MarkSent had left when it was called.
@@ -61,6 +68,7 @@ type fakeQueue struct {
 	retries    []retryCall
 	failed     []int64
 	dropped    []int64
+	unclaimed  []unclaimCall
 	gaveUpOn   map[int64]bool
 
 	claimErr error
@@ -68,7 +76,7 @@ type fakeQueue struct {
 }
 
 func (q *fakeQueue) Claim(context.Context, int) ([]storage.Pending, error) {
-	q.claims++
+	q.claims.Add(1)
 	if q.claimErr != nil {
 		return nil, q.claimErr
 	}
@@ -78,6 +86,14 @@ func (q *fakeQueue) Claim(context.Context, int) ([]storage.Pending, error) {
 	b := q.batches[0]
 	q.batches = q.batches[1:]
 	return b, nil
+}
+
+func (q *fakeQueue) Unclaim(ctx context.Context, ids []int64, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	q.unclaimed = append(q.unclaimed, unclaimCall{ids, delay})
+	return nil
 }
 
 func (q *fakeQueue) MarkSent(ctx context.Context, id int64) error {
@@ -467,8 +483,8 @@ func TestRunIdlesWithoutChannels(t *testing.T) {
 	if err := n.Run(ctx); err != nil {
 		t.Fatalf("Run with no channels: %v", err)
 	}
-	if q.claims != 0 {
-		t.Fatalf("claimed %d batches with nothing to deliver on", q.claims)
+	if q.claims.Load() != 0 {
+		t.Fatalf("claimed %d batches with nothing to deliver on", q.claims.Load())
 	}
 }
 
@@ -546,8 +562,12 @@ func TestBatchIsAbandonedWhenTheServerAsksUsToWait(t *testing.T) {
 	if len(q.retries) != 1 || q.retries[0].id != 2 {
 		t.Fatalf("retries = %+v, want the rate-limited row rescheduled", q.retries)
 	}
-	// The untouched row keeps its lease and comes back on its own; it must not
-	// have been failed or dropped.
+	// The untouched row goes back with its attempt, due when the pause is over.
+	// Left leased, it would pay an attempt per lockout without ever being sent.
+	if len(q.unclaimed) != 1 || len(q.unclaimed[0].ids) != 1 || q.unclaimed[0].ids[0] != 3 ||
+		q.unclaimed[0].delay != 30*time.Second {
+		t.Fatalf("unclaimed = %+v, want row 3 after 30s", q.unclaimed)
+	}
 	if len(q.failed) != 0 || len(q.dropped) != 0 {
 		t.Fatalf("abandoned rows were failed/dropped: failed=%v dropped=%v", q.failed, q.dropped)
 	}
@@ -671,4 +691,84 @@ func TestIdleChatsAreForgotten(t *testing.T) {
 	if _, ok := n.lastSent[222]; !ok {
 		t.Fatal("the chat just messaged was forgotten; the per-chat gap would not apply")
 	}
+}
+
+// Shutdown in the middle of a batch: the message on the wire is finished and
+// recorded, and the rest go back as if they had never been claimed.
+func TestShutdownGivesBackTheRestOfTheBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := &fakeChannel{during: func(context.Context) { cancel() }}
+	q := &fakeQueue{batches: [][]storage.Pending{{
+		pending(1, 10, 111, 1), pending(2, 11, 222, 1), pending(3, 12, 333, 1),
+	}}}
+	n, _, _ := testNotifier(q, ch)
+
+	if _, _, err := n.drainOnce(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if len(q.marked) != 1 || q.marked[0] != 1 {
+		t.Fatalf("marked = %v, want [1]", q.marked)
+	}
+	if len(q.unclaimed) != 1 || len(q.unclaimed[0].ids) != 2 || q.unclaimed[0].delay != 0 {
+		t.Fatalf("unclaimed = %+v, want rows 2 and 3, due now", q.unclaimed)
+	}
+}
+
+// Shutdown while waiting for a rate-limit slot: nothing was sent, so the row
+// itself goes back too.
+func TestShutdownBeforeASendGivesTheRowBack(t *testing.T) {
+	q := &fakeQueue{batches: [][]storage.Pending{{pending(1, 10, 111, 1), pending(2, 10, 111, 1)}}}
+	ch := &fakeChannel{}
+	n, _, _ := testNotifier(q, ch)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n.sleep = func(context.Context, time.Duration) error {
+		cancel()
+		return context.Canceled
+	}
+
+	_, _, _ = n.drainOnce(ctx)
+
+	if len(ch.sent) != 1 {
+		t.Fatalf("sent %d messages, want 1", len(ch.sent))
+	}
+	if len(q.unclaimed) != 1 || len(q.unclaimed[0].ids) != 1 || q.unclaimed[0].ids[0] != 2 {
+		t.Fatalf("unclaimed = %+v, want row 2", q.unclaimed)
+	}
+}
+
+// A retry_after longer than the health budget is the loop obeying, not dying.
+func TestLongPauseKeepsReportingProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ch := &fakeChannel{errs: []error{&notify.DeliveryError{
+			Disposition: notify.Transient, RetryAfter: 10 * time.Minute, Err: errors.New("429"),
+		}}}
+		q := &fakeQueue{batches: [][]storage.Pending{{pending(1, 10, 111, 1)}}}
+		n := New(q, notify.NewRegistry(ch), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		var beats atomic.Int32
+		n.ReportProgressTo(func() { beats.Add(1) })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- n.Run(ctx) }()
+
+		time.Sleep(9*time.Minute + 30*time.Second)
+		synctest.Wait()
+		if beats.Load() < 9 {
+			t.Errorf("beats = %d during a 10m pause, want one a minute", beats.Load())
+		}
+		if q.claims.Load() != 1 {
+			t.Errorf("claims = %d before the pause was over, want 1", q.claims.Load())
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if q.claims.Load() != 2 {
+			t.Errorf("claims = %d after the pause, want 2", q.claims.Load())
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
 }

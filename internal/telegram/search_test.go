@@ -354,3 +354,24 @@ func TestMalformedDatesAreDropped(t *testing.T) {
 // calendar. Chosen after Drake's October birthday so the arithmetic is
 // unambiguous.
 var testClock = time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+// Day-of-year shifts by one after February in a leap year, so comparing those
+// got the age wrong on the birthday itself, or the day before it.
+func TestAgeAroundLeapYears(t *testing.T) {
+	for _, tc := range []struct {
+		born string
+		now  time.Time
+		want int
+	}{
+		{"2000-12-16", time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC), 26},
+		{"2000-12-16", time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC), 25},
+		{"1999-12-16", time.Date(2028, 12, 15, 12, 0, 0, 0, time.UTC), 28},
+		{"2000-02-29", time.Date(2026, 2, 28, 12, 0, 0, 0, time.UTC), 25},
+		{"2000-02-29", time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC), 26},
+	} {
+		if got, ok := ageAt(tc.born, tc.now); !ok || got != tc.want {
+			t.Errorf("born %s, on %s: age %d (%v), want %d",
+				tc.born, tc.now.Format(time.DateOnly), got, ok, tc.want)
+		}
+	}
+}

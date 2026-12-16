@@ -1,7 +1,8 @@
 #!/bin/sh
 # Mutes or unmutes an alert, and says so in the alert chat.
 #
-# Runs inside the alertmanager container (`make silence` / `make unsilence`),
+# Runs inside the alertmanager container (`make silence` / `make unsilence`, or
+# the docker compose line they stand for on the server, which has no make),
 # where amtool and the alert bot's token already are — the token never appears
 # on the host's command line.
 #
@@ -30,7 +31,7 @@ case "${ACTION:-}" in
 add)
 	id=$($AM silence add alertname="$ALERT" --duration="$FOR" --comment="$REASON" --author=owner)
 	echo "$id"
-	say "🔕 ${ALERT} заглушено на ${FOR}. Причина: ${REASON}. Зняти: make unsilence ID=${id}"
+	say "🔕 ${ALERT} заглушено на ${FOR}. Причина: ${REASON}. Зняти: docker compose exec -T -e ACTION=expire -e ID=${id} alertmanager sh /etc/alertmanager/silence.sh"
 	;;
 expire)
 	$AM silence expire "$ID"

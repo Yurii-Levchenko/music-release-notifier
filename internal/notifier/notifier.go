@@ -65,11 +65,15 @@ const (
 	outcomeDropped
 	// outcomeBackOff: the server told us to wait. Abandon the batch.
 	outcomeBackOff
+	// outcomeNotAttempted: shutdown arrived before the send started. Abandon
+	// the batch, this row included.
+	outcomeNotAttempted
 )
 
 // Queue is the slice of storage the notifier needs.
 type Queue interface {
 	Claim(ctx context.Context, limit int) ([]storage.Pending, error)
+	Unclaim(ctx context.Context, ids []int64, delay time.Duration) error
 	MarkSent(ctx context.Context, id int64) error
 	Retry(ctx context.Context, id int64, attempts int, retryAfter time.Duration, reason string) (gaveUp bool, err error)
 	Fail(ctx context.Context, id int64, reason string) error
@@ -161,12 +165,25 @@ func (n *Notifier) Run(ctx context.Context) error {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 
+	// left is what remains of a pause longer than one idle interval.
+	var left time.Duration
 	for {
 		select {
 		case <-ctx.Done():
 			n.log.Info("notifier stopping")
 			return nil
 		case <-timer.C:
+		}
+
+		// Waiting out a long retry_after is the loop doing its job. Reporting
+		// nothing for the length of it would look like a dead worker, withhold
+		// the heartbeat and page about an outage that is not one.
+		if left > 0 {
+			n.beat()
+			step := min(left, idleInterval)
+			left -= step
+			timer.Reset(step)
+			continue
 		}
 
 		sent, pause, err := n.drainOnce(ctx)
@@ -191,7 +208,9 @@ func (n *Notifier) Run(ctx context.Context) error {
 			n.log.Warn("rate limited by the channel; pausing delivery", "for", pause.String())
 			wait = pause
 		}
-		timer.Reset(wait)
+		step := min(wait, idleInterval)
+		left = wait - step
+		timer.Reset(step)
 	}
 }
 
@@ -224,6 +243,7 @@ func (n *Notifier) drainOnce(ctx context.Context) (int, time.Duration, error) {
 
 	for i := range batch {
 		if ctx.Err() != nil {
+			n.giveBack(ctx, batch[i:], 0)
 			return i, 0, ctx.Err()
 		}
 		p := &batch[i]
@@ -243,16 +263,38 @@ func (n *Notifier) drainOnce(ctx context.Context) (int, time.Duration, error) {
 			// Telegram asked us to wait. Continuing through the batch would earn
 			// one 429 per remaining row and escalate to a much longer lockout —
 			// the exact behavior honoring retry_after is meant to avoid. The
-			// remaining rows keep their leases and come back on their own.
+			// remaining rows were never tried, so they go back unspent.
 			n.metrics.BatchesAbandoned.Inc()
+			n.giveBack(ctx, batch[i+1:], retryAfter)
 			n.log.Warn("upstream asked us to slow down; abandoning the rest of this batch",
 				"delivered", i, "abandoned", len(batch)-i-1)
 			return i, retryAfter, nil
+
+		case outcomeNotAttempted:
+			n.giveBack(ctx, batch[i:], 0)
+			return i, 0, ctx.Err()
 
 		case outcomeDone:
 		}
 	}
 	return len(batch), 0, nil
+}
+
+// giveBack returns rows this batch never got to. Failing to is not serious: the
+// lease still expires and they come back, one attempt poorer.
+func (n *Notifier) giveBack(ctx context.Context, rest []storage.Pending, delay time.Duration) {
+	if len(rest) == 0 {
+		return
+	}
+	ids := make([]int64, len(rest))
+	for i := range rest {
+		ids[i] = rest[i].ID
+	}
+	rec, cancel := recordContext(ctx)
+	defer cancel()
+	if err := n.queue.Unclaim(rec, ids, delay); err != nil {
+		n.log.Warn("could not give back unattempted notifications", "count", len(ids), "err", err)
+	}
 }
 
 // forgetIdleChats drops per-chat timing state that can no longer delay
@@ -287,8 +329,8 @@ func (n *Notifier) deliver(ctx context.Context, p *storage.Pending) (outcome, ti
 	}
 
 	if err := n.waitForSlot(ctx, p.ChatID); err != nil {
-		// Context canceled; the lease expires and the row returns.
-		return outcomeDone, 0
+		// Shutting down, and nothing has been sent yet.
+		return outcomeNotAttempted, 0
 	}
 
 	// Detached from shutdown, bounded by its own deadline. A send already

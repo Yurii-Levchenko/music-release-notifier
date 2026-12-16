@@ -14,14 +14,17 @@ import (
 
 type fakeCatchUpStore struct {
 	queued []string
-	err    error
+	// artists is whom each queued row was said to be about.
+	artists []string
+	err     error
 }
 
-func (f *fakeCatchUpStore) QueueCatchUp(_ context.Context, _ int64, rg string) (bool, error) {
+func (f *fakeCatchUpStore) QueueCatchUp(_ context.Context, _ int64, rg, artist string) (bool, error) {
 	if f.err != nil {
 		return false, f.err
 	}
 	f.queued = append(f.queued, rg)
+	f.artists = append(f.artists, artist)
 	return true, nil
 }
 
@@ -253,5 +256,31 @@ func TestCatchUpWithoutAStoreIsInert(t *testing.T) {
 	}
 	if feed.calls != 0 {
 		t.Fatal("fetched the feed with nowhere to put the result")
+	}
+}
+
+// On a collaboration the release is often filed under the other artist. The
+// catch-up has to name the one this person just subscribed to, and a release
+// nobody has recorded yet has to reach the followers of everybody on it.
+func TestCatchUpOnACollaboration(t *testing.T) {
+	joint := recent("rg-joint", tracked1, 1)
+	joint.ArtistMBIDs = []string{tracked1, tracked2}
+	feed := &fakeFeed{releases: []listenbrainz.Release{joint}}
+
+	cu := &fakeCatchUpStore{}
+	known := &fakeStore{known: map[string]bool{"rg-joint": true}}
+	if _, err := catchUpPoller(feed, known, cu).CatchUp(context.Background(), catchUpChat, tracked2); err != nil {
+		t.Fatalf("CatchUp: %v", err)
+	}
+	if len(cu.artists) != 1 || cu.artists[0] != tracked2 {
+		t.Fatalf("queued for artists %v, want [%s]", cu.artists, tracked2)
+	}
+
+	unknown := &fakeStore{}
+	if _, err := catchUpPoller(feed, unknown, cu).CatchUp(context.Background(), catchUpChat, tracked2); err != nil {
+		t.Fatalf("CatchUp: %v", err)
+	}
+	if len(unknown.records) != 1 || len(unknown.records[0].rel.CreditedMBIDs) != 2 {
+		t.Fatalf("records = %+v, want one crediting both artists", unknown.records)
 	}
 }

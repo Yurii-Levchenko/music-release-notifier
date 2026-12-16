@@ -67,7 +67,7 @@ tests:
           - exp_labels:
               severity: warning
             exp_annotations:
-              summary: No verified database backup in over 48 hours
+              summary: No verified database backup in over 26 hours
               description: "Every subscription, artist and release lives in one Postgres volume on one machine. Check `docker compose logs backup`."
 
   # The 16.09–06.10 case: the newest dump keeps getting older. Warning, not
@@ -84,10 +84,10 @@ tests:
       - series: 'releaseradar_poller_last_success_timestamp_seconds{job="releaseradar", instance="app:8080"}'
         values: '0+300x600'
     alert_rule_test:
-      - eval_time: 47h
+      - eval_time: 25h
         alertname: BackupStale
         exp_alerts: []
-      - eval_time: 49h
+      - eval_time: 27h
         alertname: BackupStale
         exp_alerts:
           - exp_labels:
@@ -95,9 +95,9 @@ tests:
               job: releaseradar
               instance: app:8080
             exp_annotations:
-              summary: No verified database backup in over 48 hours
+              summary: No verified database backup in over 26 hours
               description: "Every subscription, artist and release lives in one Postgres volume on one machine. Check `docker compose logs backup`."
-      - eval_time: 49h
+      - eval_time: 27h
         alertname: PollerStalled
         exp_alerts: []
 
