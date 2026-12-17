@@ -68,6 +68,8 @@ linters:
             - "**/internal/config/**"
             - "**/internal/listenbrainz/**"
             - "**/internal/musicbrainz/**"
+            - "**/internal/itunes/**"
+            - "**/internal/shadow/**"
             - "**/cmd/**"
           deny:
             - pkg: github.com/mymmrac/telego
