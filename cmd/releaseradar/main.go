@@ -24,12 +24,14 @@ import (
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/backup"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/health"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/httpx"
+	"github.com/Yurii-Levchenko/music-release-notifier/internal/itunes"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/listenbrainz"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/metrics"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/musicbrainz"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/notifier"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/notify"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/poller"
+	"github.com/Yurii-Levchenko/music-release-notifier/internal/shadow"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/storage"
 	"github.com/Yurii-Levchenko/music-release-notifier/internal/telegram"
 )
@@ -261,6 +263,15 @@ func run() error {
 	}
 
 	g.Go(func() error { return releasePoller.Run(gctx) })
+
+	// Apple's catalog on trial next to ListenBrainz (SPEC.md D17). It writes
+	// down what each source shows and sends nothing. Not in the health
+	// registry: a measurement that stalls is not an outage.
+	comparison := shadow.New(itunes.New(), lb, storage.NewSightings(pool), log)
+	g.Go(func() error {
+		comparison.Run(gctx)
+		return nil
+	})
 
 	// The notifier drains whatever the poller queued. It starts even with no
 	// channels configured, so that "the queue is filling and nobody is draining
