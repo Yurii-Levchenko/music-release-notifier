@@ -36,6 +36,10 @@ type NewRelease struct {
 	AppleCoverURL string
 	Explicit      *bool
 	TrackCount    int
+	// FromAlbum and FromAlbumDate are set for a track released ahead of its
+	// album (D20): the album it belongs to, and when that is due.
+	FromAlbum     string
+	FromAlbumDate time.Time
 	// ArtistMBID is the artist the release is filed under.
 	ArtistMBID string
 	// CreditedMBIDs is everybody credited on it, so that a collaboration
@@ -237,14 +241,14 @@ func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) 
 		INSERT INTO releases
 			(release_group_mbid, apple_collection_id, apple_url, artist_mbid, title,
 			 primary_type, release_date, cover_url, dedup_key, match_key,
-			 apple_cover_url, explicit, track_count)
+			 apple_cover_url, explicit, track_count, from_album, from_album_date)
 		VALUES (NULLIF($1, '')::uuid, NULLIF($2::bigint, 0), NULLIF($3, ''), $4, $5,
 		        $6, $7, NULLIF($8, ''), $9, $10,
-		        NULLIF($11, ''), $12, NULLIF($13::int, 0))
+		        NULLIF($11, ''), $12, NULLIF($13::int, 0), NULLIF($14, ''), $15)
 		RETURNING id`,
 		rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.ArtistMBID, rel.Title,
 		rel.PrimaryType, rel.ReleaseDate, rel.CoverURL, DedupKey(rel), key,
-		rel.AppleCoverURL, rel.Explicit, rel.TrackCount,
+		rel.AppleCoverURL, rel.Explicit, rel.TrackCount, rel.FromAlbum, nullDate(rel.FromAlbumDate),
 	).Scan(&out.ReleaseID)
 	if err != nil {
 		return FanOut{}, fmt.Errorf("insert release %s: %w", describe(rel), err)
@@ -262,15 +266,28 @@ func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelea
 			apple_url           = COALESCE(apple_url, NULLIF($4, '')),
 			cover_url           = COALESCE(cover_url, NULLIF($5, '')),
 			apple_cover_url     = COALESCE(apple_cover_url, NULLIF($6, '')),
-			explicit            = COALESCE(explicit, $7),
-			track_count         = COALESCE(track_count, NULLIF($8::int, 0))
+			-- Explicit if any edition is: Apple lists the clean and the explicit
+			-- one as two collections, and the clean one is often seen first.
+			explicit            = CASE WHEN $7::boolean IS NULL THEN explicit
+			                           ELSE COALESCE(explicit, false) OR $7::boolean END,
+			track_count         = COALESCE(track_count, NULLIF($8::int, 0)),
+			from_album          = COALESCE(from_album, NULLIF($9, '')),
+			from_album_date     = COALESCE(from_album_date, $10)
 		WHERE id = $1`,
 		id, rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.CoverURL,
-		rel.AppleCoverURL, rel.Explicit, rel.TrackCount)
+		rel.AppleCoverURL, rel.Explicit, rel.TrackCount, rel.FromAlbum, nullDate(rel.FromAlbumDate))
 	if err != nil {
 		return fmt.Errorf("enrich release %s: %w", describe(rel), err)
 	}
 	return nil
+}
+
+// nullDate stores the zero time as NULL.
+func nullDate(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
 }
 
 // describe names a release in an error by whichever id it has.

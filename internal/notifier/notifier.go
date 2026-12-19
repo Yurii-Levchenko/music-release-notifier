@@ -358,6 +358,8 @@ func (n *Notifier) deliver(ctx context.Context, p *storage.Pending) (outcome, ti
 		AppleMusicURL: p.AppleMusicURL,
 		Explicit:      p.Explicit,
 		TrackCount:    p.TrackCount,
+		FromAlbum:     p.FromAlbum,
+		FromAlbumDate: p.FromAlbumDate,
 		Links: notify.ArtistLinks{
 			Spotify:    p.Spotify,
 			YouTube:    p.YouTube,

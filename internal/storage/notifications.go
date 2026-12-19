@@ -73,6 +73,8 @@ type Pending struct {
 	AppleMusicURL string
 	Explicit      bool
 	TrackCount    int
+	FromAlbum     string
+	FromAlbumDate time.Time
 
 	// Streaming links, joined from the artist. Empty when the artist was
 	// subscribed to before link lookups existed.
@@ -153,6 +155,7 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		          -- Archive redirects to archive.org, which is slow (C57, D19).
 		          coalesce(r.apple_cover_url, r.cover_url, ''),
 		          coalesce(r.explicit, false), coalesce(r.track_count, 0),
+		          coalesce(r.from_album, ''), r.from_album_date,
 		          coalesce(a.links->>'spotify', ''),
 		          coalesce(a.links->>'youtube', ''),
 		          coalesce(a.links->>'apple_music', ''),
@@ -167,9 +170,11 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 	for rows.Next() {
 		var p Pending
 		var appleURL string
+		var fromAlbumDate *time.Time
 		if err := rows.Scan(&p.ID, &p.UserID, &p.ChatID, &p.Attempts, &p.CatchUp,
 			&p.ReleaseID, &p.ReleaseGroupMBID, &appleURL, &p.ArtistMBID, &p.ArtistName, &p.Title, &p.PrimaryType,
 			&p.ReleaseDate, &p.CoverURL, &p.Explicit, &p.TrackCount,
+			&p.FromAlbum, &fromAlbumDate,
 			&p.Spotify, &p.YouTube, &p.AppleMusic, &p.Instagram); err != nil {
 			return nil, fmt.Errorf("scan claimed notification: %w", err)
 		}
@@ -187,6 +192,9 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 			p.InfoURL = appleURL
 		}
 		p.AppleMusicURL = appleURL
+		if fromAlbumDate != nil {
+			p.FromAlbumDate = *fromAlbumDate
+		}
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {

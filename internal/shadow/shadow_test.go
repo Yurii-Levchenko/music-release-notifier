@@ -16,8 +16,15 @@ import (
 var today = time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
 
 type fakeApple struct {
-	calls []string
-	reply func(call int, id string) ([]itunes.Album, error)
+	calls     []string
+	reply     func(call int, id string) ([]itunes.Album, error)
+	songs     []itunes.Song
+	songCalls []string
+}
+
+func (f *fakeApple) ArtistSongs(_ context.Context, id string) ([]itunes.Song, error) {
+	f.songCalls = append(f.songCalls, id)
+	return f.songs, nil
 }
 
 func (f *fakeApple) ArtistAlbums(_ context.Context, id string) ([]itunes.Album, error) {
@@ -233,5 +240,71 @@ func TestAnAppleOutageIsAFailedPoll(t *testing.T) {
 	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
 	if len(rec.polls) != 1 || rec.polls[0] == nil {
 		t.Fatalf("polls %v, want one failure", rec.polls)
+	}
+}
+
+// "Orange juice" (16.12) ahead of "Smile Week" (27.01): announced as a single
+// that says which album it is from. Tracks of albums already out are the
+// album's, and nobody's songs are asked for without a pre-order.
+func TestATrackAheadOfItsAlbumIsASingle(t *testing.T) {
+	store, rec := newStore(1), &fakeRecorder{everOK: true}
+	apple := &fakeApple{
+		reply: func(int, string) ([]itunes.Album, error) {
+			return []itunes.Album{{CollectionID: 50, ArtistID: 1, Title: "Smile Week", ReleaseDate: day(40)}}, nil
+		},
+		songs: []itunes.Song{
+			{TrackID: 51, ArtistID: 1, Title: "Orange juice", ReleaseDate: day(-2), CollectionID: 50,
+				URL: "https://music.apple.com/us/song/orange-juice/51", ArtworkURL: "https://a/1200x1200bb.jpg"},
+			{TrackID: 52, ArtistID: 1, Title: "Not out yet", ReleaseDate: day(40), CollectionID: 50},
+			{TrackID: 53, ArtistID: 1, Title: "From an old album", ReleaseDate: day(-1), CollectionID: 9},
+			{TrackID: 54, ArtistID: 7, Title: "Somebody else's", ReleaseDate: day(-1), CollectionID: 50},
+		},
+	}
+	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
+
+	if len(rec.recorded) != 1 {
+		t.Fatalf("recorded %+v, want only Orange juice", rec.recorded)
+	}
+	got := rec.recorded[0]
+	if got.AppleCollectionID != 51 || got.Title != "Orange juice" || got.PrimaryType != "Single" ||
+		got.FromAlbum != "Smile Week" || !got.FromAlbumDate.Equal(day(40)) || got.TrackCount != 1 {
+		t.Fatalf("recorded %+v", got)
+	}
+}
+
+func TestNoSongLookupWithoutAPreorder(t *testing.T) {
+	store, rec := newStore(1), &fakeRecorder{everOK: true}
+	apple := &fakeApple{reply: appleCatalogWithoutPreorders}
+	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
+	if len(apple.songCalls) != 0 {
+		t.Fatalf("asked for songs %d times with no pre-order in sight", len(apple.songCalls))
+	}
+}
+
+func appleCatalogWithoutPreorders(int, string) ([]itunes.Album, error) {
+	return []itunes.Album{{CollectionID: 1, ArtistID: 1, Title: "Easy - Single", ReleaseDate: day(-2)}}, nil
+}
+
+
+// OVERWERK: "Vessel (piano)" came out on 16.12 and its eight tracks also sit
+// on the pre-order "INDEX", dated 16.12. They are the album's tracks, not
+// eight singles.
+func TestTracksOfAnAlbumAlreadyOutAreNotSingles(t *testing.T) {
+	store, rec := newStore(1), &fakeRecorder{everOK: true}
+	apple := &fakeApple{
+		reply: func(int, string) ([]itunes.Album, error) {
+			return []itunes.Album{
+				{CollectionID: 60, ArtistID: 1, Title: "Vessel (piano)", ReleaseDate: day(-3), TrackCount: 8},
+				{CollectionID: 61, ArtistID: 1, Title: "INDEX", ReleaseDate: day(26)},
+			}, nil
+		},
+		songs: []itunes.Song{
+			{TrackID: 62, ArtistID: 1, Title: "Beyond (piano)", ReleaseDate: day(-3), CollectionID: 61},
+			{TrackID: 63, ArtistID: 1, Title: "Geist (piano)", ReleaseDate: day(-3), CollectionID: 61},
+		},
+	}
+	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
+	if len(rec.recorded) != 1 || rec.recorded[0].AppleCollectionID != 60 {
+		t.Fatalf("recorded %+v, want only the album", rec.recorded)
 	}
 }

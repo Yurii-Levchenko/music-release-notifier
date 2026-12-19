@@ -114,17 +114,21 @@ func New() *Client {
 
 type lookupResponse struct {
 	Results []struct {
-		WrapperType    string `json:"wrapperType"`
-		CollectionID   int64  `json:"collectionId"`
-		ArtistID       int64  `json:"artistId"`
-		CollectionName string `json:"collectionName"`
-		ArtistName     string `json:"artistName"`
-		ReleaseDate    string `json:"releaseDate"`
-		ViewURL        string `json:"collectionViewUrl"`
-		Artwork100     string `json:"artworkUrl100"`
-		TrackCount     int    `json:"trackCount"`
-		Explicitness   string `json:"collectionExplicitness"`
-		Genre          string `json:"primaryGenreName"`
+		WrapperType       string `json:"wrapperType"`
+		CollectionID      int64  `json:"collectionId"`
+		ArtistID          int64  `json:"artistId"`
+		CollectionName    string `json:"collectionName"`
+		ArtistName        string `json:"artistName"`
+		ReleaseDate       string `json:"releaseDate"`
+		ViewURL           string `json:"collectionViewUrl"`
+		Artwork100        string `json:"artworkUrl100"`
+		TrackCount        int    `json:"trackCount"`
+		Explicitness      string `json:"collectionExplicitness"`
+		Genre             string `json:"primaryGenreName"`
+		TrackID           int64  `json:"trackId"`
+		TrackName         string `json:"trackName"`
+		TrackViewURL      string `json:"trackViewUrl"`
+		TrackExplicitness string `json:"trackExplicitness"`
 	} `json:"results"`
 }
 
@@ -132,13 +136,94 @@ type lookupResponse struct {
 // they only appear on. It waits its turn under the rate limit and does not
 // retry: the caller knows whether a second attempt is worth anything.
 func (c *Client) ArtistAlbums(ctx context.Context, artistID string) ([]Album, error) {
+	parsed, err := c.lookup(ctx, artistID, "album")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Album, 0, len(parsed.Results))
+	for i := range parsed.Results {
+		r := &parsed.Results[i]
+		if r.WrapperType != "collection" || r.CollectionID == 0 {
+			continue
+		}
+		date, err := time.Parse(time.RFC3339, r.ReleaseDate)
+		if err != nil {
+			continue
+		}
+		out = append(out, Album{
+			CollectionID: r.CollectionID,
+			ArtistID:     r.ArtistID,
+			Title:        r.CollectionName,
+			ArtistCredit: r.ArtistName,
+			ReleaseDate:  date,
+			URL:          cleanURL(r.ViewURL),
+			ArtworkURL:   artwork(r.Artwork100, 1200),
+			TrackCount:   r.TrackCount,
+			Explicit:     r.Explicitness == "explicit",
+			Genre:        r.Genre,
+		})
+	}
+	return out, nil
+}
+
+// Song is one track. Only what the pre-release check needs (D20): a track
+// released ahead of its album carries its own date, earlier than the album's.
+type Song struct {
+	TrackID      int64
+	ArtistID     int64
+	Title        string
+	ArtistCredit string
+	ReleaseDate  time.Time
+	CollectionID int64
+	AlbumTitle   string
+	URL          string
+	ArtworkURL   string
+	Explicit     bool
+}
+
+// ArtistSongs returns an artist's most recent tracks. The album lookup cannot
+// answer "which tracks of a pre-order are already out": Apple lists a
+// pre-order album with no tracks at all, but the artist's songs include them.
+func (c *Client) ArtistSongs(ctx context.Context, artistID string) ([]Song, error) {
+	parsed, err := c.lookup(ctx, artistID, "song")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Song, 0, len(parsed.Results))
+	for i := range parsed.Results {
+		r := &parsed.Results[i]
+		if r.WrapperType != "track" || r.TrackID == 0 {
+			continue
+		}
+		date, err := time.Parse(time.RFC3339, r.ReleaseDate)
+		if err != nil {
+			continue
+		}
+		out = append(out, Song{
+			TrackID:      r.TrackID,
+			ArtistID:     r.ArtistID,
+			Title:        r.TrackName,
+			ArtistCredit: r.ArtistName,
+			ReleaseDate:  date,
+			CollectionID: r.CollectionID,
+			AlbumTitle:   r.CollectionName,
+			URL:          cleanURL(r.TrackViewURL),
+			ArtworkURL:   artwork(r.Artwork100, 1200),
+			Explicit:     r.TrackExplicitness == "explicit",
+		})
+	}
+	return out, nil
+}
+
+// lookup is one rate-limited request for an artist's catalog of one kind.
+func (c *Client) lookup(ctx context.Context, artistID, entity string) (*lookupResponse, error) {
 	if err := c.limiter.Wait(ctx); err != nil {
 		return nil, fmt.Errorf("itunes: wait for rate limit: %w", err)
 	}
 
 	q := url.Values{}
 	q.Set("id", artistID)
-	q.Set("entity", "album")
+	q.Set("entity", entity)
 	q.Set("limit", strconv.Itoa(lookupLimit))
 	q.Set("sort", "recent")
 
@@ -171,31 +256,7 @@ func (c *Client) ArtistAlbums(ctx context.Context, artistID string) ([]Album, er
 	if len(parsed.Results) == 0 {
 		return nil, fmt.Errorf("itunes: no artist with id %s", artistID)
 	}
-
-	out := make([]Album, 0, len(parsed.Results))
-	for i := range parsed.Results {
-		r := &parsed.Results[i]
-		if r.WrapperType != "collection" || r.CollectionID == 0 {
-			continue
-		}
-		date, err := time.Parse(time.RFC3339, r.ReleaseDate)
-		if err != nil {
-			continue
-		}
-		out = append(out, Album{
-			CollectionID: r.CollectionID,
-			ArtistID:     r.ArtistID,
-			Title:        r.CollectionName,
-			ArtistCredit: r.ArtistName,
-			ReleaseDate:  date,
-			URL:          cleanURL(r.ViewURL),
-			ArtworkURL:   artwork(r.Artwork100, 1200),
-			TrackCount:   r.TrackCount,
-			Explicit:     r.Explicitness == "explicit",
-			Genre:        r.Genre,
-		})
-	}
-	return out, nil
+	return &parsed, nil
 }
 
 // ArtistID takes the numeric id out of an Apple Music artist link, which comes

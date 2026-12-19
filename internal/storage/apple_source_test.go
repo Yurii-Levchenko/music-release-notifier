@@ -334,3 +334,52 @@ func TestAppleDetailsReachTheMessage(t *testing.T) {
 		t.Fatalf("cover %q page %q explicit %v tracks %d", cover, page, isExplicit, tracks)
 	}
 }
+
+// ListenBrainz files "Orange juice" as a single; Apple's sighting of the same
+// track adds the album it is from, without a second notification.
+func TestAPreReleaseTrackMeetsTheListenBrainzSingle(t *testing.T) {
+	ctx, releases := subscribedReleases(t)
+	lb := fromListenBrainz
+	lb.Title = "Orange juice"
+	track := fromApple
+	track.Title, track.AppleCollectionID = "Orange juice", 6841847160
+	track.FromAlbum, track.FromAlbumDate = "Smile Week", time.Date(2027, 1, 27, 0, 0, 0, 0, time.UTC)
+	for _, rel := range []storage.NewRelease{lb, track} {
+		if _, err := releases.Record(ctx, rel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var album string
+	var due time.Time
+	if err := testDBPool.QueryRow(ctx,
+		`SELECT from_album, from_album_date FROM releases WHERE artist_mbid = $1`, relArtist).Scan(&album, &due); err != nil {
+		t.Fatal(err)
+	}
+	if album != "Smile Week" || !due.Equal(track.FromAlbumDate) {
+		t.Fatalf("from_album %q due %v", album, due)
+	}
+	if n := countNotifications(ctx, t, relChatA); n != 1 {
+		t.Fatalf("%d notifications, want 1", n)
+	}
+}
+
+// Apple lists the clean edition first; the explicit one must still mark it.
+func TestExplicitIfAnyEditionIs(t *testing.T) {
+	ctx, releases := subscribedReleases(t)
+	clean, dirty := false, true
+	a, b := fromApple, fromApple
+	a.Explicit = &clean
+	b.AppleCollectionID, b.Explicit = b.AppleCollectionID+1, &dirty
+	for _, rel := range []storage.NewRelease{a, b} {
+		if _, err := releases.Record(ctx, rel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var explicit bool
+	if err := testDBPool.QueryRow(ctx, `SELECT explicit FROM releases WHERE artist_mbid = $1`, relArtist).Scan(&explicit); err != nil {
+		t.Fatal(err)
+	}
+	if !explicit {
+		t.Fatal("the explicit edition did not mark the release explicit")
+	}
+}

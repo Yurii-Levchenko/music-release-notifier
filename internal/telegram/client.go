@@ -336,6 +336,16 @@ func formatRelease(rel notify.Release, now time.Time) string {
 		b.WriteString(rel.ReleaseDate.Format("02.01.2006"))
 	}
 
+	if rel.FromAlbum != "" {
+		b.WriteString("\nЗ альбому «")
+		b.WriteString(html.EscapeString(trimRunes(rel.FromAlbum, maxTitleRunes)))
+		b.WriteString("»")
+		if rel.FromAlbumDate.After(now) {
+			b.WriteString(", що вийде ")
+			b.WriteString(rel.FromAlbumDate.Format("02.01.2006"))
+		}
+	}
+
 	if listen := listenRow(rel); listen != "" {
 		b.WriteString("\n\n")
 		b.WriteString(listen)
