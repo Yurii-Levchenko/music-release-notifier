@@ -55,10 +55,13 @@ func TestSendRepliesWithAQuietPreview(t *testing.T) {
 		t.Fatalf("calls %q", calls)
 	}
 	body := f.bodies["sendAudio"][0]
-	for _, want := range []string{"disable_notification", "reply_parameters", "Christmas Trees", "Apple Music", "m4a bytes"} {
+	for _, want := range []string{"disable_notification", "reply_parameters", "Christmas Trees", "m4a bytes"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("sendAudio body lacks %q", want)
 		}
+	}
+	if strings.Contains(body, `name="caption"`) {
+		t.Error("the preview carries a caption; the player says it all")
 	}
 }
 
