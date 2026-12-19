@@ -171,11 +171,18 @@ func (c *Client) FreshReleases(ctx context.Context, days int) ([]Release, error)
 // coverURL builds the Cover Art Archive address from fields already in the
 // response. We never request it: Telegram fetches the image itself when the
 // notification is sent, so this costs zero HTTP calls (SPEC.md C27).
+//
+// 1200 px, not 250: the 250 px thumbnail looked blurry in the chat, and
+// Telegram scales photos to about 1280 px anyway. Checked on the newest 40
+// covers on 19.12.2026: every release that has a 250 px thumbnail has a
+// 1200 px one too (C57). The bigger file (~200–600 KB) did not make archive.org
+// measurably slower — its latency dominates — and a slow fetch is already
+// retried once in the Telegram notifier.
 func coverURL(releaseMBID string, caaID int64) string {
 	if releaseMBID == "" || caaID == 0 {
 		return ""
 	}
-	return "https://coverartarchive.org/release/" + releaseMBID + "/front-250"
+	return "https://coverartarchive.org/release/" + releaseMBID + "/front-1200"
 }
 
 // parseReleaseDate accepts the full date the feed uses. MusicBrainz elsewhere
