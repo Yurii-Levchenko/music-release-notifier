@@ -245,7 +245,7 @@ func (w *Worker) readApple(ctx context.Context, artists []storage.FollowedArtist
 				found.add(al, a.MBID, strconv.FormatInt(al.ArtistID, 10) == id)
 			}
 		}
-		if !w.readPreReleases(ctx, &run, &found, a.MBID, id, albums, oldest, today) {
+		if !w.readSongs(ctx, &run, &found, a.MBID, id, albums, oldest, today) {
 			complete = false
 			return run
 		}
@@ -253,12 +253,19 @@ func (w *Worker) readApple(ctx context.Context, artists []storage.FollowedArtist
 	return run
 }
 
-// readPreReleases finds tracks out ahead of their album (D20): "Orange juice"
-// was out on 16.12, its album "Smile Week" is due on 27.01, and the album
-// lookup shows only the album, with a future date and no tracks. Asked only
-// for artists with a pre-order, so it costs a request only when there can be
-// an answer. ok is false when the pass should stop.
-func (w *Worker) readPreReleases(
+// readSongs reads an artist's tracks for two things the album lookup lacks.
+//
+// Tracks out ahead of their album (D20): "Orange juice" was out on 16.12, its
+// album "Smile Week" is due on 27.01, and the album lookup shows only the
+// album, with a future date and no tracks.
+//
+// Previews (D21): Apple's 30-second clip is a property of a track, so the
+// first track of each new record is where its preview comes from.
+//
+// Asked only for artists with a pre-order or a new record of their own, so it
+// costs a request only when there can be an answer. ok is false when the pass
+// should stop.
+func (w *Worker) readSongs(
 	ctx context.Context, run *storage.SourceRun, found *gathered,
 	artistMBID, id string, albums []itunes.Album, oldest, today time.Time,
 ) bool {
@@ -269,24 +276,32 @@ func (w *Worker) readPreReleases(
 	// album came out. Those are the album's, already announced with it — eight
 	// "singles" would be noise (found replaying a production copy, C59).
 	releasedOn := map[time.Time]bool{}
+	// New records of this artist's own that this pass announces, which want
+	// a preview.
+	fresh := map[int64]bool{}
 	for i := range albums {
 		al := &albums[i]
 		if strconv.FormatInt(al.ArtistID, 10) != id {
 			continue
 		}
-		if d := utcDay(al.ReleaseDate); d.After(today) {
+		d := utcDay(al.ReleaseDate)
+		if d.After(today) {
 			preorders[al.CollectionID] = al
-		} else {
-			releasedOn[d] = true
+			continue
+		}
+		releasedOn[d] = true
+		if !d.Before(oldest) && announceable(al, today) {
+			fresh[al.CollectionID] = true
 		}
 	}
-	if len(preorders) == 0 || w.recorder == nil {
+	if (len(preorders) == 0 && len(fresh) == 0) || w.recorder == nil {
 		return true
 	}
 	songs, ok := w.songs(ctx, run, id)
 	if !ok {
 		return false
 	}
+	found.previews(songs, fresh)
 	for i := range songs {
 		s := &songs[i]
 		album, isPreRelease := preorders[s.CollectionID]
@@ -322,6 +337,9 @@ type candidate struct {
 	// features followed artists.
 	main     string
 	credited []string
+	// preview is the track whose 30-second clip goes with it (D21); nil when
+	// Apple has none or it was not asked for.
+	preview *itunes.Song
 }
 
 func (g *gathered) add(al *itunes.Album, artistMBID string, isMain bool) {
@@ -340,6 +358,30 @@ func (g *gathered) add(al *itunes.Album, artistMBID string, isMain bool) {
 	c.credited = append(c.credited, artistMBID)
 }
 
+// previews gives each fresh record the preview of its first track. Apple's
+// song lookup lists an artist's tracks newest first, so the order they come
+// in says nothing about their place on the record.
+func (g *gathered) previews(songs []itunes.Song, fresh map[int64]bool) {
+	for i := range songs {
+		s := &songs[i]
+		c, ok := g.byID[s.CollectionID]
+		if !ok || !fresh[s.CollectionID] || s.PreviewURL == "" {
+			continue
+		}
+		if c.preview == nil || before(s, c.preview) {
+			c.preview = s
+		}
+	}
+}
+
+// before reports whether a comes earlier on its record than b.
+func before(a, b *itunes.Song) bool {
+	if a.DiscNumber != b.DiscNumber {
+		return a.DiscNumber < b.DiscNumber
+	}
+	return a.TrackNumber < b.TrackNumber
+}
+
 // addTrack adds a track out ahead of its album, as a single of its own: that
 // is what it is to somebody listening, and what MusicBrainz files it as.
 // Apple's ids are unique across albums and tracks, so the track id can stand
@@ -351,7 +393,11 @@ func (g *gathered) addTrack(s *itunes.Song, album *itunes.Album, artistMBID stri
 		URL: s.URL, ArtworkURL: s.ArtworkURL, TrackCount: 1, Explicit: s.Explicit,
 	}
 	g.add(al, artistMBID, true)
-	g.byID[al.CollectionID].fromAlbum = album
+	c := g.byID[al.CollectionID]
+	c.fromAlbum = album
+	if s.PreviewURL != "" {
+		c.preview = s
+	}
 }
 
 // record announces what this pass found. A record that only features followed
@@ -409,6 +455,8 @@ func (w *Worker) recordRelease(ctx context.Context, c *candidate, notify bool) {
 		TrackCount:        al.TrackCount,
 		FromAlbum:         fromAlbumTitle(c.fromAlbum),
 		FromAlbumDate:     fromAlbumDate(c.fromAlbum),
+		PreviewURL:        previewURL(c.preview),
+		PreviewTitle:      previewTitle(c.preview),
 	}, notify)
 	if err != nil {
 		w.log.Error("apple: could not record a release", "collection", al.CollectionID, "err", err)
@@ -485,4 +533,18 @@ func fromAlbumDate(al *itunes.Album) time.Time {
 		return time.Time{}
 	}
 	return utcDay(al.ReleaseDate)
+}
+
+func previewURL(s *itunes.Song) string {
+	if s == nil {
+		return ""
+	}
+	return s.PreviewURL
+}
+
+func previewTitle(s *itunes.Song) string {
+	if s == nil {
+		return ""
+	}
+	return s.Title
 }

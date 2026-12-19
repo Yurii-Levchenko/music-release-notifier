@@ -60,6 +60,16 @@ type Metrics struct {
 	// actually reaching people, which no other metric shows.
 	CoverSends *prometheus.CounterVec
 
+	// PreviewSends tracks Apple's 30-second previews (D21): sent, or lost to
+	// a failed download or send. The notification goes out either way.
+	PreviewSends *prometheus.CounterVec
+
+	// MessageUpdates tracks updates of delivered messages (D21): updated,
+	// left for a retry, or given up on. Kept apart from Notifications so a
+	// failed update — the message is already out — never counts toward the
+	// delivery alerts.
+	MessageUpdates *prometheus.CounterVec
+
 	// --- poller ---
 
 	// ReleasesFound counts what the feed returned; the Friday spike should be
@@ -141,6 +151,18 @@ func New(reg prometheus.Registerer) *Metrics {
 			Namespace: namespace,
 			Name:      "cover_sends_total",
 			Help:      "Release artwork outcomes: ok, retried_ok, degraded_to_text.",
+		}, "outcome"),
+
+		PreviewSends: factory.counterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "preview_sends_total",
+			Help:      "Apple preview outcomes: ok, download_failed, send_failed.",
+		}, "outcome"),
+
+		MessageUpdates: factory.counterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Name:      "message_updates_total",
+			Help:      "Updates of delivered messages: ok, retry, dropped.",
 		}, "outcome"),
 
 		ReleasesFound: factory.counter(prometheus.CounterOpts{
@@ -228,6 +250,12 @@ func (m *Metrics) initSeries() {
 	}
 	for _, outcome := range []string{"ok", "retried_ok", "degraded_to_text"} {
 		m.CoverSends.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{"ok", "download_failed", "send_failed"} {
+		m.PreviewSends.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{"ok", "retry", "dropped"} {
+		m.MessageUpdates.WithLabelValues(outcome)
 	}
 	for _, kind := range []string{"message", "callback_query", "my_chat_member", "other"} {
 		m.BotUpdates.WithLabelValues(kind)

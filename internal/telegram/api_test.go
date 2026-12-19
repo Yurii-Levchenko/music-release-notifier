@@ -29,6 +29,8 @@ type fakeAPI struct {
 	methods []string
 	// answers are used up one per call to that method; after them, success.
 	answers map[string][]string
+	// bodies are the raw requests, by method, for tests that look inside.
+	bodies map[string][]string
 }
 
 func (f *fakeAPI) calls() string {
@@ -38,11 +40,15 @@ func (f *fakeAPI) calls() string {
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	_, _ = io.Copy(io.Discard, r.Body)
+	raw, _ := io.ReadAll(r.Body)
 	method := path.Base(r.URL.Path)
 
 	f.mu.Lock()
 	f.methods = append(f.methods, method)
+	if f.bodies == nil {
+		f.bodies = map[string][]string{}
+	}
+	f.bodies[method] = append(f.bodies[method], string(raw))
 	body := `{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":1,"type":"private"}}}`
 	if method == "answerCallbackQuery" {
 		body = `{"ok":true,"result":true}`
@@ -76,9 +82,10 @@ func badRequest(description string) string {
 
 func sendCover(t *testing.T, f *fakeAPI) error {
 	t.Helper()
-	return NewNotifier(apiClient(t, f)).Send(context.Background(),
+	_, err := NewNotifier(apiClient(t, f)).Send(context.Background(),
 		notify.Recipient{Address: "1"},
 		notify.Release{ArtistName: "A", Title: "B", CoverURL: "https://example.com/x.jpg"})
+	return err
 }
 
 // A release must not be lost over its picture, whatever Telegram calls the

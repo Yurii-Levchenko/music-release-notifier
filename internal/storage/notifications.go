@@ -75,6 +75,14 @@ type Pending struct {
 	TrackCount    int
 	FromAlbum     string
 	FromAlbumDate time.Time
+	// PreviewURL is Apple's 30-second clip of PreviewTitle (D21).
+	PreviewURL   string
+	PreviewTitle string
+
+	// MessageRef and PreviewSent describe the message already delivered; set
+	// only on a row claimed for an update.
+	MessageRef  string
+	PreviewSent bool
 
 	// Streaming links, joined from the artist. Empty when the artist was
 	// subscribed to before link lookups existed.
@@ -148,59 +156,12 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		  AND u.id = n.user_id
 		  AND r.id = n.release_id
 		  AND a.mbid = COALESCE(n.artist_mbid, r.artist_mbid)
-		RETURNING n.id, n.user_id, u.telegram_chat_id, n.attempts, n.kind = 'catch_up',
-		          r.id, coalesce(r.release_group_mbid::text, ''), coalesce(r.apple_url, ''), a.mbid, a.name, r.title, r.primary_type,
-		          r.release_date,
-		          -- Apple's artwork first: 1200 px from a CDN, where Cover Art
-		          -- Archive redirects to archive.org, which is slow (C57, D19).
-		          coalesce(r.apple_cover_url, r.cover_url, ''),
-		          coalesce(r.explicit, false), coalesce(r.track_count, 0),
-		          coalesce(r.from_album, ''), r.from_album_date,
-		          coalesce(a.links->>'spotify', ''),
-		          coalesce(a.links->>'youtube', ''),
-		          coalesce(a.links->>'apple_music', ''),
-		          coalesce(a.links->>'instagram', '')`,
+		RETURNING `+claimedColumns,
 		limit, n.lease.Seconds(), n.maxAttempts)
 	if err != nil {
 		return nil, fmt.Errorf("claim notifications: %w", err)
 	}
-	defer rows.Close()
-
-	var out []Pending
-	for rows.Next() {
-		var p Pending
-		var appleURL string
-		var fromAlbumDate *time.Time
-		if err := rows.Scan(&p.ID, &p.UserID, &p.ChatID, &p.Attempts, &p.CatchUp,
-			&p.ReleaseID, &p.ReleaseGroupMBID, &appleURL, &p.ArtistMBID, &p.ArtistName, &p.Title, &p.PrimaryType,
-			&p.ReleaseDate, &p.CoverURL, &p.Explicit, &p.TrackCount,
-			&p.FromAlbum, &fromAlbumDate,
-			&p.Spotify, &p.YouTube, &p.AppleMusic, &p.Instagram); err != nil {
-			return nil, fmt.Errorf("scan claimed notification: %w", err)
-		}
-		// The release group, not the artist. The title in a notification is the
-		// title of the release, and linking it to the artist page was simply
-		// wrong — somebody who taps a release name expects that release.
-		//
-		// The release group rather than the release: the group is what the
-		// dedup key is built on (D7), and it is the page that lists every
-		// edition, which is the useful one when a release is region-specific.
-		p.InfoURL = "https://musicbrainz.org/release-group/" + p.ReleaseGroupMBID
-		if p.ReleaseGroupMBID == "" {
-			// Only Apple knows this release (D18): its page there is the
-			// only page it has.
-			p.InfoURL = appleURL
-		}
-		p.AppleMusicURL = appleURL
-		if fromAlbumDate != nil {
-			p.FromAlbumDate = *fromAlbumDate
-		}
-		out = append(out, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate claimed notifications: %w", err)
-	}
-	return out, nil
+	return scanPending(rows)
 }
 
 // Unclaim gives back rows that were claimed but never attempted, due again
@@ -230,11 +191,15 @@ func (n *Notifications) Unclaim(ctx context.Context, ids []int64, delay time.Dur
 }
 
 // MarkSent closes a notification for good.
-func (n *Notifications) MarkSent(ctx context.Context, id int64) error {
+//
+// ref is the channel's handle on the delivered message, kept so that it can
+// be updated later (D21); previewSent says Apple's preview went with it.
+func (n *Notifications) MarkSent(ctx context.Context, id int64, ref string, previewSent bool) error {
 	_, err := n.db.Exec(ctx, `
 		UPDATE notifications
-		SET state = 'sent', sent_at = now(), last_error = NULL
-		WHERE id = $1`, id)
+		SET state = 'sent', sent_at = now(), last_error = NULL,
+		    message_ref = NULLIF($2, ''), preview_sent = $3
+		WHERE id = $1`, id, ref, previewSent)
 	if err != nil {
 		return fmt.Errorf("mark notification %d sent: %w", id, err)
 	}
@@ -384,4 +349,129 @@ func truncateError(s string) string {
 		return s
 	}
 	return s[:maxLen] + "…"
+}
+
+// claimedColumns is what a claimed notification carries, for the first send
+// and for an update alike. Aliases: n notifications, u users, r releases,
+// a artists.
+const claimedColumns = `
+		n.id, n.user_id, u.telegram_chat_id, n.attempts, n.kind = 'catch_up',
+		r.id, coalesce(r.release_group_mbid::text, ''), coalesce(r.apple_url, ''), a.mbid, a.name, r.title, r.primary_type,
+		r.release_date,
+		-- Apple's artwork first: 1200 px from a CDN, where Cover Art
+		-- Archive redirects to archive.org, which is slow (C57, D19).
+		coalesce(r.apple_cover_url, r.cover_url, ''),
+		coalesce(r.explicit, false), coalesce(r.track_count, 0),
+		coalesce(r.from_album, ''), r.from_album_date,
+		coalesce(r.preview_url, ''), coalesce(r.preview_title, ''),
+		coalesce(n.message_ref, ''), n.preview_sent,
+		coalesce(a.links->>'spotify', ''),
+		coalesce(a.links->>'youtube', ''),
+		coalesce(a.links->>'apple_music', ''),
+		coalesce(a.links->>'instagram', '')`
+
+func scanPending(rows pgx.Rows) ([]Pending, error) {
+	defer rows.Close()
+
+	var out []Pending
+	for rows.Next() {
+		var p Pending
+		var appleURL string
+		var fromAlbumDate *time.Time
+		if err := rows.Scan(&p.ID, &p.UserID, &p.ChatID, &p.Attempts, &p.CatchUp,
+			&p.ReleaseID, &p.ReleaseGroupMBID, &appleURL, &p.ArtistMBID, &p.ArtistName, &p.Title, &p.PrimaryType,
+			&p.ReleaseDate, &p.CoverURL, &p.Explicit, &p.TrackCount,
+			&p.FromAlbum, &fromAlbumDate,
+			&p.PreviewURL, &p.PreviewTitle, &p.MessageRef, &p.PreviewSent,
+			&p.Spotify, &p.YouTube, &p.AppleMusic, &p.Instagram); err != nil {
+			return nil, fmt.Errorf("scan claimed notification: %w", err)
+		}
+		// The release group, not the artist. The title in a notification is the
+		// title of the release, and linking it to the artist page was simply
+		// wrong — somebody who taps a release name expects that release.
+		//
+		// The release group rather than the release: the group is what the
+		// dedup key is built on (D7), and it is the page that lists every
+		// edition, which is the useful one when a release is region-specific.
+		p.InfoURL = "https://musicbrainz.org/release-group/" + p.ReleaseGroupMBID
+		if p.ReleaseGroupMBID == "" {
+			// Only Apple knows this release (D18): its page there is the
+			// only page it has.
+			p.InfoURL = appleURL
+		}
+		p.AppleMusicURL = appleURL
+		if fromAlbumDate != nil {
+			p.FromAlbumDate = *fromAlbumDate
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate claimed notifications: %w", err)
+	}
+	return out, nil
+}
+
+// maxRefreshAttempts bounds how often an update of one message is tried. An
+// update is a nicety: the notification itself is already delivered.
+const maxRefreshAttempts = 3
+
+// ClaimRefresh leases delivered notifications whose release has learned
+// something their message lacks (D21), the same way Claim leases new ones.
+func (n *Notifications) ClaimRefresh(ctx context.Context, limit int) ([]Pending, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := n.db.Query(ctx, `
+		WITH due AS (
+			SELECT n.id
+			FROM notifications n
+			JOIN users u ON u.id = n.user_id
+			WHERE n.refresh_due <= now()
+			  AND n.state = 'sent'
+			  AND n.message_ref IS NOT NULL
+			  AND n.refresh_attempts < $3
+			  AND u.blocked_at IS NULL
+			ORDER BY n.refresh_due
+			LIMIT $1
+			FOR UPDATE OF n SKIP LOCKED
+		)
+		UPDATE notifications n
+		SET refresh_due = now() + make_interval(secs => $2),
+		    refresh_attempts = n.refresh_attempts + 1
+		FROM due, users u, releases r, artists a
+		WHERE n.id = due.id
+		  AND u.id = n.user_id
+		  AND r.id = n.release_id
+		  AND a.mbid = COALESCE(n.artist_mbid, r.artist_mbid)
+		RETURNING `+claimedColumns,
+		limit, n.lease.Seconds(), maxRefreshAttempts)
+	if err != nil {
+		return nil, fmt.Errorf("claim notifications to update: %w", err)
+	}
+	return scanPending(rows)
+}
+
+// MarkRefreshed records an update that went through. ref replaces the old
+// handle when the channel had to deliver the message anew.
+func (n *Notifications) MarkRefreshed(ctx context.Context, id int64, ref string, previewSent bool) error {
+	_, err := n.db.Exec(ctx, `
+		UPDATE notifications
+		SET refresh_due = NULL,
+		    message_ref = COALESCE(NULLIF($2, ''), message_ref),
+		    preview_sent = preview_sent OR $3
+		WHERE id = $1`, id, ref, previewSent)
+	if err != nil {
+		return fmt.Errorf("mark notification %d updated: %w", id, err)
+	}
+	return nil
+}
+
+// DropRefresh gives up on updating a message. The notification stands as
+// first delivered.
+func (n *Notifications) DropRefresh(ctx context.Context, id int64) error {
+	_, err := n.db.Exec(ctx, `UPDATE notifications SET refresh_due = NULL WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("drop the update of notification %d: %w", id, err)
+	}
+	return nil
 }

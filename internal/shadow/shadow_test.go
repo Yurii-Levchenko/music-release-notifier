@@ -272,17 +272,40 @@ func TestATrackAheadOfItsAlbumIsASingle(t *testing.T) {
 	}
 }
 
-func TestNoSongLookupWithoutAPreorder(t *testing.T) {
+func TestNoSongLookupWithNothingNew(t *testing.T) {
 	store, rec := newStore(1), &fakeRecorder{everOK: true}
-	apple := &fakeApple{reply: appleCatalogWithoutPreorders}
+	apple := &fakeApple{reply: func(int, string) ([]itunes.Album, error) {
+		return []itunes.Album{
+			{CollectionID: 1, ArtistID: 1, Title: "Easy - Single", ReleaseDate: day(-30)},
+			// New, but filed under somebody else: not this artist's to preview.
+			{CollectionID: 2, ArtistID: 9, Title: "Guest Spot - Single", ReleaseDate: day(-2)},
+		}, nil
+	}}
 	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
 	if len(apple.songCalls) != 0 {
-		t.Fatalf("asked for songs %d times with no pre-order in sight", len(apple.songCalls))
+		t.Fatalf("asked for songs %d times with no pre-order or new record", len(apple.songCalls))
 	}
 }
 
-func appleCatalogWithoutPreorders(int, string) ([]itunes.Album, error) {
-	return []itunes.Album{{CollectionID: 1, ArtistID: 1, Title: "Easy - Single", ReleaseDate: day(-2)}}, nil
+// D21: a new record's preview is its first track's, whatever order Apple
+// lists the tracks in.
+func TestANewRecordGetsItsFirstTracksPreview(t *testing.T) {
+	store, rec := newStore(1), &fakeRecorder{everOK: true}
+	apple := &fakeApple{
+		reply: func(int, string) ([]itunes.Album, error) {
+			return []itunes.Album{{CollectionID: 70, ArtistID: 1, Title: "Oh Christmas Trees - EP", ReleaseDate: day(-1), TrackCount: 3}}, nil
+		},
+		songs: []itunes.Song{
+			{TrackID: 73, ArtistID: 1, Title: "Third", CollectionID: 70, DiscNumber: 1, TrackNumber: 3, PreviewURL: "p3"},
+			{TrackID: 71, ArtistID: 1, Title: "First", CollectionID: 70, DiscNumber: 1, TrackNumber: 1, PreviewURL: "p1"},
+			{TrackID: 72, ArtistID: 1, Title: "Second", CollectionID: 70, DiscNumber: 1, TrackNumber: 2, PreviewURL: "p2"},
+			{TrackID: 80, ArtistID: 1, Title: "Old", CollectionID: 9, DiscNumber: 1, TrackNumber: 1, PreviewURL: "old"},
+		},
+	}
+	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
+	if len(rec.recorded) != 1 || rec.recorded[0].PreviewURL != "p1" || rec.recorded[0].PreviewTitle != "First" {
+		t.Fatalf("recorded %+v", rec.recorded)
+	}
 }
 
 // OVERWERK: "Vessel (piano)" came out on 16.12 and its eight tracks also sit

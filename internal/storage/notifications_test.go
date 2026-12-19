@@ -276,7 +276,7 @@ func TestMarkSentClosesTheNotification(t *testing.T) {
 		"aaaa1111-0000-4000-8000-000000000105", "bbbb1111-0000-4000-8000-000000000105")
 
 	outbox := storage.NewNotifications(tx, time.Nanosecond, 5)
-	if err := outbox.MarkSent(ctx, f.notifID); err != nil {
+	if err := outbox.MarkSent(ctx, f.notifID, "text:1", false); err != nil {
 		t.Fatalf("mark sent: %v", err)
 	}
 
@@ -451,7 +451,7 @@ func TestQueueDepthCountsPendingWork(t *testing.T) {
 		t.Fatalf("oldest = %v, want the backdated fixture's age", oldest)
 	}
 
-	if err := outbox.MarkSent(ctx, f.notifID); err != nil {
+	if err := outbox.MarkSent(ctx, f.notifID, "text:1", false); err != nil {
 		t.Fatalf("mark sent: %v", err)
 	}
 	sentDepth, _, err := outbox.QueueDepth(ctx)

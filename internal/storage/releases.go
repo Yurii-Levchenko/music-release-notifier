@@ -40,6 +40,10 @@ type NewRelease struct {
 	// album (D20): the album it belongs to, and when that is due.
 	FromAlbum     string
 	FromAlbumDate time.Time
+	// PreviewURL is Apple's 30-second clip of PreviewTitle, a track on it
+	// (D21). Empty when Apple has none.
+	PreviewURL   string
+	PreviewTitle string
 	// ArtistMBID is the artist the release is filed under.
 	ArtistMBID string
 	// CreditedMBIDs is everybody credited on it, so that a collaboration
@@ -241,14 +245,17 @@ func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) 
 		INSERT INTO releases
 			(release_group_mbid, apple_collection_id, apple_url, artist_mbid, title,
 			 primary_type, release_date, cover_url, dedup_key, match_key,
-			 apple_cover_url, explicit, track_count, from_album, from_album_date)
+			 apple_cover_url, explicit, track_count, from_album, from_album_date,
+			 preview_url, preview_title)
 		VALUES (NULLIF($1, '')::uuid, NULLIF($2::bigint, 0), NULLIF($3, ''), $4, $5,
 		        $6, $7, NULLIF($8, ''), $9, $10,
-		        NULLIF($11, ''), $12, NULLIF($13::int, 0), NULLIF($14, ''), $15)
+		        NULLIF($11, ''), $12, NULLIF($13::int, 0), NULLIF($14, ''), $15,
+		        NULLIF($16, ''), NULLIF($17, ''))
 		RETURNING id`,
 		rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.ArtistMBID, rel.Title,
 		rel.PrimaryType, rel.ReleaseDate, rel.CoverURL, DedupKey(rel), key,
 		rel.AppleCoverURL, rel.Explicit, rel.TrackCount, rel.FromAlbum, nullDate(rel.FromAlbumDate),
+		rel.PreviewURL, rel.PreviewTitle,
 	).Scan(&out.ReleaseID)
 	if err != nil {
 		return FanOut{}, fmt.Errorf("insert release %s: %w", describe(rel), err)
@@ -258,26 +265,59 @@ func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) 
 
 // enrich adds what this source knows and the row lacks. Never overwrites:
 // whichever source saw a release first owns its title and date.
+//
+// When that changes anything a notification shows, the notifications already
+// out are marked for an update (D21): ListenBrainz usually sees a release
+// hours before Apple does, so without this the first message is the one with
+// no Apple cover, link or preview, and it stays that way.
 func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelease) error {
-	_, err := tx.Exec(ctx, `
-		UPDATE releases SET
-			release_group_mbid  = COALESCE(release_group_mbid, NULLIF($2, '')::uuid),
-			apple_collection_id = COALESCE(apple_collection_id, NULLIF($3::bigint, 0)),
-			apple_url           = COALESCE(apple_url, NULLIF($4, '')),
-			cover_url           = COALESCE(cover_url, NULLIF($5, '')),
-			apple_cover_url     = COALESCE(apple_cover_url, NULLIF($6, '')),
+	var shown bool
+	err := tx.QueryRow(ctx, `
+		WITH old AS (
+			SELECT apple_url, apple_cover_url, explicit, track_count,
+			       from_album, from_album_date, preview_url
+			FROM releases WHERE id = $1
+		)
+		UPDATE releases r SET
+			release_group_mbid  = COALESCE(r.release_group_mbid, NULLIF($2, '')::uuid),
+			apple_collection_id = COALESCE(r.apple_collection_id, NULLIF($3::bigint, 0)),
+			apple_url           = COALESCE(r.apple_url, NULLIF($4, '')),
+			cover_url           = COALESCE(r.cover_url, NULLIF($5, '')),
+			apple_cover_url     = COALESCE(r.apple_cover_url, NULLIF($6, '')),
 			-- Explicit if any edition is: Apple lists the clean and the explicit
 			-- one as two collections, and the clean one is often seen first.
-			explicit            = CASE WHEN $7::boolean IS NULL THEN explicit
-			                           ELSE COALESCE(explicit, false) OR $7::boolean END,
-			track_count         = COALESCE(track_count, NULLIF($8::int, 0)),
-			from_album          = COALESCE(from_album, NULLIF($9, '')),
-			from_album_date     = COALESCE(from_album_date, $10)
-		WHERE id = $1`,
+			explicit            = CASE WHEN $7::boolean IS NULL THEN r.explicit
+			                           ELSE COALESCE(r.explicit, false) OR $7::boolean END,
+			track_count         = COALESCE(r.track_count, NULLIF($8::int, 0)),
+			from_album          = COALESCE(r.from_album, NULLIF($9, '')),
+			from_album_date     = COALESCE(r.from_album_date, $10),
+			preview_url         = COALESCE(r.preview_url, NULLIF($11, '')),
+			preview_title       = COALESCE(r.preview_title, NULLIF($12, ''))
+		FROM old
+		WHERE r.id = $1
+		-- The CTE reads the row as it was; RETURNING sees it as it is now.
+		RETURNING (old.apple_url, old.apple_cover_url, old.explicit, old.track_count,
+		           old.from_album, old.from_album_date, old.preview_url)
+		          IS DISTINCT FROM
+		          (r.apple_url, r.apple_cover_url, r.explicit, r.track_count,
+		           r.from_album, r.from_album_date, r.preview_url)`,
 		id, rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.CoverURL,
-		rel.AppleCoverURL, rel.Explicit, rel.TrackCount, rel.FromAlbum, nullDate(rel.FromAlbumDate))
+		rel.AppleCoverURL, rel.Explicit, rel.TrackCount, rel.FromAlbum, nullDate(rel.FromAlbumDate),
+		rel.PreviewURL, rel.PreviewTitle).Scan(&shown)
 	if err != nil {
 		return fmt.Errorf("enrich release %s: %w", describe(rel), err)
+	}
+	if !shown {
+		return nil
+	}
+	// Pending ones too: a row claimed before this commit is being sent with
+	// what the release used to say. Its update finds nothing to change if the
+	// claim came after, which costs one request.
+	if _, err := tx.Exec(ctx, `
+		UPDATE notifications
+		SET refresh_due = now(), refresh_attempts = 0
+		WHERE release_id = $1 AND state IN ('pending', 'sent')`, id); err != nil {
+		return fmt.Errorf("mark notifications of release %s for an update: %w", describe(rel), err)
 	}
 	return nil
 }

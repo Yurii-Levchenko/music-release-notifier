@@ -383,3 +383,63 @@ func TestExplicitIfAnyEditionIs(t *testing.T) {
 		t.Fatal("the explicit edition did not mark the release explicit")
 	}
 }
+
+// D21: ListenBrainz usually sees a release first, so the message goes out
+// without Apple's cover, link or preview. When Apple's sighting adds them, the
+// delivered message is due an update — once, and not for a sighting that
+// adds nothing.
+func TestAppleDetailsMarkTheDeliveredMessageForAnUpdate(t *testing.T) {
+	ctx, releases := subscribedReleases(t)
+	outbox := storage.NewNotifications(testDBPool, 5*time.Minute, 5)
+
+	if _, err := releases.Record(ctx, fromListenBrainz, true); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := outbox.Claim(ctx, 50)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claimed %d, err %v", len(claimed), err)
+	}
+	id := claimed[0].ID
+	if err := outbox.MarkSent(ctx, id, "photo:7", false); err != nil {
+		t.Fatal(err)
+	}
+	if due, _ := outbox.ClaimRefresh(ctx, 50); len(due) != 0 {
+		t.Fatalf("%d updates due before Apple said anything", len(due))
+	}
+
+	apple := fromApple
+	apple.CoverURL, apple.AppleCoverURL = "", "https://is1-ssl.mzstatic.com/image/thumb/a/1200x1200bb.jpg"
+	apple.PreviewURL, apple.PreviewTitle = "https://audio-ssl.itunes.apple.com/p/x.m4a", "Money, Cash, Hoes"
+	if _, err := releases.Record(ctx, apple, true); err != nil {
+		t.Fatal(err)
+	}
+	due, err := outbox.ClaimRefresh(ctx, 50)
+	if err != nil || len(due) != 1 {
+		t.Fatalf("%d updates due, err %v — want the delivered message", len(due), err)
+	}
+	p := due[0]
+	if p.ID != id || p.MessageRef != "photo:7" || p.PreviewSent || p.CoverURL != apple.AppleCoverURL ||
+		p.AppleMusicURL != apple.AppleURL || p.PreviewURL != apple.PreviewURL || p.PreviewTitle != apple.PreviewTitle {
+		t.Fatalf("update %+v", p)
+	}
+	if err := outbox.MarkRefreshed(ctx, id, "", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// The same sighting again changes nothing, so nothing is due.
+	if _, err := releases.Record(ctx, apple, true); err != nil {
+		t.Fatal(err)
+	}
+	if due, _ := outbox.ClaimRefresh(ctx, 50); len(due) != 0 {
+		t.Fatalf("%d updates due after a sighting that added nothing", len(due))
+	}
+	var ref string
+	var preview bool
+	if err := testDBPool.QueryRow(ctx,
+		`SELECT message_ref, preview_sent FROM notifications WHERE id = $1`, id).Scan(&ref, &preview); err != nil {
+		t.Fatal(err)
+	}
+	if ref != "photo:7" || !preview {
+		t.Fatalf("ref %q preview %v", ref, preview)
+	}
+}

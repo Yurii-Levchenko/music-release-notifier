@@ -29,21 +29,36 @@ type fakeChannel struct {
 	// during runs inside Send, standing in for whatever happens while the
 	// request is on the wire — a SIGTERM, for one.
 	during func(ctx context.Context)
+
+	updates   []notify.Delivered
+	updateErr error
 }
 
 func (f *fakeChannel) Kind() string { return "telegram" }
 
-func (f *fakeChannel) Send(ctx context.Context, to notify.Recipient, rel notify.Release) error {
+func (f *fakeChannel) Send(ctx context.Context, to notify.Recipient, rel notify.Release) (notify.Delivered, error) {
 	if f.during != nil {
 		f.during(ctx)
 	}
 	f.sent = append(f.sent, sentMessage{to: to, rel: rel})
+	err := f.err
 	if len(f.errs) > 0 {
-		err := f.errs[0]
+		err = f.errs[0]
 		f.errs = f.errs[1:]
-		return err
 	}
-	return f.err
+	if err != nil {
+		return notify.Delivered{}, err
+	}
+	return notify.Delivered{Ref: "photo:1", Preview: rel.PreviewURL != ""}, nil
+}
+
+func (f *fakeChannel) Update(_ context.Context, _ notify.Recipient, was notify.Delivered, rel notify.Release) (notify.Delivered, error) {
+	f.updates = append(f.updates, was)
+	if f.updateErr != nil {
+		return was, f.updateErr
+	}
+	was.Preview = was.Preview || rel.PreviewURL != ""
+	return was, nil
 }
 
 type retryCall struct {
@@ -73,6 +88,32 @@ type fakeQueue struct {
 
 	claimErr error
 	depth    int
+
+	refs      []string
+	refreshes [][]storage.Pending
+	refreshed []int64
+	previewed []bool
+	unrefresh []int64
+}
+
+func (q *fakeQueue) ClaimRefresh(context.Context, int) ([]storage.Pending, error) {
+	if len(q.refreshes) == 0 {
+		return nil, nil
+	}
+	b := q.refreshes[0]
+	q.refreshes = q.refreshes[1:]
+	return b, nil
+}
+
+func (q *fakeQueue) MarkRefreshed(_ context.Context, id int64, _ string, preview bool) error {
+	q.refreshed = append(q.refreshed, id)
+	q.previewed = append(q.previewed, preview)
+	return nil
+}
+
+func (q *fakeQueue) DropRefresh(_ context.Context, id int64) error {
+	q.unrefresh = append(q.unrefresh, id)
+	return nil
 }
 
 func (q *fakeQueue) Claim(context.Context, int) ([]storage.Pending, error) {
@@ -96,7 +137,7 @@ func (q *fakeQueue) Unclaim(ctx context.Context, ids []int64, delay time.Duratio
 	return nil
 }
 
-func (q *fakeQueue) MarkSent(ctx context.Context, id int64) error {
+func (q *fakeQueue) MarkSent(ctx context.Context, id int64, ref string, _ bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -104,6 +145,7 @@ func (q *fakeQueue) MarkSent(ctx context.Context, id int64) error {
 		q.markBudget = append(q.markBudget, time.Until(d))
 	}
 	q.marked = append(q.marked, id)
+	q.refs = append(q.refs, ref)
 	return nil
 }
 
@@ -444,7 +486,7 @@ func TestSendHasItsOwnDeadline(t *testing.T) {
 	}
 }
 
-func (q *failingMarkQueue) MarkSent(context.Context, int64) error {
+func (q *failingMarkQueue) MarkSent(context.Context, int64, string, bool) error {
 	return errors.New("database unreachable")
 }
 
@@ -771,4 +813,66 @@ func TestLongPauseKeepsReportingProgress(t *testing.T) {
 			t.Errorf("Run: %v", err)
 		}
 	})
+}
+
+// D21: with nothing new to send, delivered messages whose release learned
+// something are updated, and the outcome is written down.
+func TestDeliveredMessagesAreUpdatedWhenTheQueueIsEmpty(t *testing.T) {
+	p := pending(7, 10, 100, 1)
+	p.MessageRef, p.PreviewURL = "text:41", "https://audio-ssl.itunes.apple.com/p/x.m4a"
+	q := &fakeQueue{refreshes: [][]storage.Pending{{p}}}
+	ch := &fakeChannel{}
+	n, _, _ := testNotifier(q, ch)
+
+	handled, _, err := n.drainOnce(context.Background())
+	if err != nil || handled != 1 {
+		t.Fatalf("handled %d, err %v", handled, err)
+	}
+	if len(ch.updates) != 1 || ch.updates[0].Ref != "text:41" || ch.updates[0].Preview {
+		t.Fatalf("updates %+v", ch.updates)
+	}
+	if len(q.refreshed) != 1 || q.refreshed[0] != 7 || !q.previewed[0] {
+		t.Fatalf("refreshed %v previewed %v", q.refreshed, q.previewed)
+	}
+}
+
+// New notifications go first: updates wait for a drain with nothing to send.
+func TestUpdatesWaitForNewNotifications(t *testing.T) {
+	q := &fakeQueue{
+		batches:   [][]storage.Pending{{pending(1, 10, 100, 1)}},
+		refreshes: [][]storage.Pending{{pending(7, 10, 100, 1)}},
+	}
+	ch := &fakeChannel{}
+	n, _, _ := testNotifier(q, ch)
+	if _, _, err := n.drainOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(ch.updates) != 0 || len(q.marked) != 1 || q.refs[0] != "photo:1" {
+		t.Fatalf("updates %v marked %v refs %v", ch.updates, q.marked, q.refs)
+	}
+}
+
+// A message that cannot be updated stays as delivered; one that failed for a
+// passing reason is left for the lease to bring back.
+func TestAFailedUpdateIsDroppedOrRetried(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err     error
+		dropped bool
+	}{
+		"rejected":  {&notify.DeliveryError{Disposition: notify.BadMessage, Err: errors.New("message to edit not found")}, true},
+		"transient": {&notify.DeliveryError{Disposition: notify.Transient, Err: errors.New("502")}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := pending(7, 10, 100, 1)
+			p.MessageRef = "photo:41"
+			q := &fakeQueue{refreshes: [][]storage.Pending{{p}}}
+			n, _, _ := testNotifier(q, &fakeChannel{updateErr: tc.err})
+			if _, _, err := n.drainOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(q.refreshed) != 0 || (len(q.unrefresh) == 1) != tc.dropped {
+				t.Fatalf("refreshed %v dropped %v", q.refreshed, q.unrefresh)
+			}
+		})
+	}
 }
