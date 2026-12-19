@@ -35,6 +35,10 @@ type Release struct {
 	Explicit bool
 	// TrackCount is 0 when unknown.
 	TrackCount int
+	// FromAlbum is set for a track released ahead of its album (D20), with
+	// the date that album is due. Empty for everything else.
+	FromAlbum     string
+	FromAlbumDate time.Time
 
 	// Links are the artist's own destinations. Empty is normal: they are
 	// looked up once per artist, and an artist subscribed to before that

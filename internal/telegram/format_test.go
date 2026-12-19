@@ -490,3 +490,21 @@ func TestTrackCountPlural(t *testing.T) {
 		}
 	}
 }
+
+func TestATrackAheadOfItsAlbumSaysWhichAlbum(t *testing.T) {
+	got := formatRelease(notify.Release{
+		ArtistName: "aimyon", Title: "Orange juice", PrimaryType: "Single",
+		FromAlbum: "Smile Week", FromAlbumDate: testClock.AddDate(0, 1, 0),
+	}, testClock)
+	want := "З альбому «Smile Week», що вийде " + testClock.AddDate(0, 1, 0).Format("02.01.2006")
+	if !strings.Contains(got, want) {
+		t.Errorf("missing %q:\n%s", want, got)
+	}
+	out := formatRelease(notify.Release{
+		ArtistName: "aimyon", Title: "Orange juice", PrimaryType: "Single",
+		FromAlbum: "Smile Week", FromAlbumDate: testClock.AddDate(0, 0, -1),
+	}, testClock)
+	if !strings.Contains(out, "З альбому «Smile Week»") || strings.Contains(out, "що вийде") {
+		t.Errorf("an album already out should not be called due:\n%s", out)
+	}
+}

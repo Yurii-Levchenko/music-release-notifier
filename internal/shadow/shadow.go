@@ -46,6 +46,7 @@ const (
 // Apple is the slice of the iTunes client this needs.
 type Apple interface {
 	ArtistAlbums(ctx context.Context, artistID string) ([]itunes.Album, error)
+	ArtistSongs(ctx context.Context, artistID string) ([]itunes.Song, error)
 }
 
 // Feed is the slice of ListenBrainz this needs.
@@ -244,9 +245,68 @@ func (w *Worker) readApple(ctx context.Context, artists []storage.FollowedArtist
 				found.add(al, a.MBID, strconv.FormatInt(al.ArtistID, 10) == id)
 			}
 		}
+		if !w.readPreReleases(ctx, &run, &found, a.MBID, id, albums, oldest, today) {
+			complete = false
+			return run
+		}
 	}
 	return run
 }
+
+// readPreReleases finds tracks out ahead of their album (D20): "Orange juice"
+// was out on 16.12, its album "Smile Week" is due on 27.01, and the album
+// lookup shows only the album, with a future date and no tracks. Asked only
+// for artists with a pre-order, so it costs a request only when there can be
+// an answer. ok is false when the pass should stop.
+func (w *Worker) readPreReleases(
+	ctx context.Context, run *storage.SourceRun, found *gathered,
+	artistMBID, id string, albums []itunes.Album, oldest, today time.Time,
+) bool {
+	preorders := map[int64]*itunes.Album{}
+	// Days on which a record of this artist came out. A pre-order album can
+	// carry tracks first released on another record: OVERWERK's "INDEX" holds
+	// the eight tracks of "Vessel (piano)", all dated 16.12, the day that
+	// album came out. Those are the album's, already announced with it — eight
+	// "singles" would be noise (found replaying a production copy, C59).
+	releasedOn := map[time.Time]bool{}
+	for i := range albums {
+		al := &albums[i]
+		if strconv.FormatInt(al.ArtistID, 10) != id {
+			continue
+		}
+		if d := utcDay(al.ReleaseDate); d.After(today) {
+			preorders[al.CollectionID] = al
+		} else {
+			releasedOn[d] = true
+		}
+	}
+	if len(preorders) == 0 || w.recorder == nil {
+		return true
+	}
+	songs, ok := w.songs(ctx, run, id)
+	if !ok {
+		return false
+	}
+	for i := range songs {
+		s := &songs[i]
+		album, isPreRelease := preorders[s.CollectionID]
+		if !isPreRelease || strconv.FormatInt(s.ArtistID, 10) != id {
+			continue
+		}
+		if d := utcDay(s.ReleaseDate); d.After(today) || d.Before(oldest) || releasedOn[d] {
+			continue
+		}
+		w.record(ctx, run, storage.Sighting{
+			Source: sourceApple, ExternalID: strconv.FormatInt(s.TrackID, 10), ArtistMBID: artistMBID,
+			Title: s.Title, ArtistCredit: s.ArtistCredit, ReleaseDate: s.ReleaseDate,
+			ReleaseType: "pre-release track",
+		})
+		found.addTrack(s, album, artistMBID)
+	}
+	return true
+}
+
+func utcDay(t time.Time) time.Time { return t.UTC().Truncate(24 * time.Hour) }
 
 // gathered is one pass's announceable Apple releases, in the order first seen.
 type gathered struct {
@@ -256,6 +316,8 @@ type gathered struct {
 
 type candidate struct {
 	album *itunes.Album
+	// fromAlbum is set for a track released ahead of its album (D20).
+	fromAlbum *itunes.Album
 	// main is the followed artist Apple files it under; empty when it only
 	// features followed artists.
 	main     string
@@ -276,6 +338,20 @@ func (g *gathered) add(al *itunes.Album, artistMBID string, isMain bool) {
 		c.main = artistMBID
 	}
 	c.credited = append(c.credited, artistMBID)
+}
+
+// addTrack adds a track out ahead of its album, as a single of its own: that
+// is what it is to somebody listening, and what MusicBrainz files it as.
+// Apple's ids are unique across albums and tracks, so the track id can stand
+// in the collection id's place.
+func (g *gathered) addTrack(s *itunes.Song, album *itunes.Album, artistMBID string) {
+	al := &itunes.Album{
+		CollectionID: s.TrackID, ArtistID: s.ArtistID,
+		Title: s.Title + " - Single", ArtistCredit: s.ArtistCredit, ReleaseDate: s.ReleaseDate,
+		URL: s.URL, ArtworkURL: s.ArtworkURL, TrackCount: 1, Explicit: s.Explicit,
+	}
+	g.add(al, artistMBID, true)
+	g.byID[al.CollectionID].fromAlbum = album
 }
 
 // record announces what this pass found. A record that only features followed
@@ -331,6 +407,8 @@ func (w *Worker) recordRelease(ctx context.Context, c *candidate, notify bool) {
 		AppleCoverURL:     al.ArtworkURL,
 		Explicit:          &al.Explicit,
 		TrackCount:        al.TrackCount,
+		FromAlbum:         fromAlbumTitle(c.fromAlbum),
+		FromAlbumDate:     fromAlbumDate(c.fromAlbum),
 	}, notify)
 	if err != nil {
 		w.log.Error("apple: could not record a release", "collection", al.CollectionID, "err", err)
@@ -345,11 +423,23 @@ func (w *Worker) recordRelease(ctx context.Context, c *candidate, notify bool) {
 // lookup asks about one artist. ok is false when the pass should stop; an
 // ordinary failure costs only that artist.
 func (w *Worker) lookup(ctx context.Context, run *storage.SourceRun, id string) (albums []itunes.Album, ok bool) {
+	return retrying(ctx, w, run, id, w.apple.ArtistAlbums)
+}
+
+// songs asks for an artist's tracks, the same way.
+func (w *Worker) songs(ctx context.Context, run *storage.SourceRun, id string) ([]itunes.Song, bool) {
+	return retrying(ctx, w, run, id, w.apple.ArtistSongs)
+}
+
+func retrying[T any](
+	ctx context.Context, w *Worker, run *storage.SourceRun, id string,
+	ask func(context.Context, string) ([]T, error),
+) ([]T, bool) {
 	for refusals := 0; ; {
 		run.Requests++
-		albums, err := w.apple.ArtistAlbums(ctx, id)
+		got, err := ask(ctx, id)
 		if err == nil {
-			return albums, true
+			return got, true
 		}
 		if ctx.Err() != nil {
 			return nil, false
@@ -381,4 +471,18 @@ func (w *Worker) record(ctx context.Context, run *storage.SourceRun, g storage.S
 		return
 	}
 	run.Sighted++
+}
+
+func fromAlbumTitle(al *itunes.Album) string {
+	if al == nil {
+		return ""
+	}
+	return al.DisplayTitle()
+}
+
+func fromAlbumDate(al *itunes.Album) time.Time {
+	if al == nil {
+		return time.Time{}
+	}
+	return utcDay(al.ReleaseDate)
 }
