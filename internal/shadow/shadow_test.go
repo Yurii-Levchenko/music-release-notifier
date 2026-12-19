@@ -285,7 +285,6 @@ func appleCatalogWithoutPreorders(int, string) ([]itunes.Album, error) {
 	return []itunes.Album{{CollectionID: 1, ArtistID: 1, Title: "Easy - Single", ReleaseDate: day(-2)}}, nil
 }
 
-
 // OVERWERK: "Vessel (piano)" came out on 16.12 and its eight tracks also sit
 // on the pre-order "INDEX", dated 16.12. They are the album's tracks, not
 // eight singles.
