@@ -129,7 +129,7 @@ func TestFreshReleasesParsesAndFiltersUnusableEntries(t *testing.T) {
 		t.Fatalf("release date = %v, want %v", first.ReleaseDate, want)
 	}
 	// The cover URL is assembled from the response, never fetched (SPEC.md C27).
-	if want := "https://coverartarchive.org/release/7097ffd2-d133-47cd-a6bb-3cf6a98755a3/front-250"; first.CoverURL != want {
+	if want := "https://coverartarchive.org/release/7097ffd2-d133-47cd-a6bb-3cf6a98755a3/front-1200"; first.CoverURL != want {
 		t.Fatalf("cover URL = %q, want %q", first.CoverURL, want)
 	}
 
