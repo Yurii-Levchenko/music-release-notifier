@@ -101,7 +101,8 @@ tests:
         alertname: PollerStalled
         exp_alerts: []
 
-  # The poller has not succeeded for over 25 hours while the app is up.
+  # The poller has not succeeded for over 7 hours while the app is up. Two
+  # missed polls are not yet an alert.
   - name: a stalled poller is a warning
     interval: 5m
     input_series:
@@ -110,7 +111,10 @@ tests:
       - series: 'releaseradar_poller_last_success_timestamp_seconds{job="releaseradar", instance="app:8080"}'
         values: '0x400'
     alert_rule_test:
-      - eval_time: 26h
+      - eval_time: 6h
+        alertname: PollerStalled
+        exp_alerts: []
+      - eval_time: 8h
         alertname: PollerStalled
         exp_alerts:
           - exp_labels:
@@ -118,7 +122,7 @@ tests:
               job: releaseradar
               instance: app:8080
             exp_annotations:
-              summary: No successful poll in over 25 hours
+              summary: No successful poll in over 7 hours
               description: "New releases are not being detected, so notifications are late. The 7-day window means nothing is lost if polling resumes this week."
 
   # A revoked token on a day with nothing to send: the only trace is the long

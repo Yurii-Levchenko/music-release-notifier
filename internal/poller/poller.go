@@ -1,6 +1,6 @@
 // Package poller turns the ListenBrainz feed into queued notifications.
 //
-// It runs once a day. That is enough because the feed is a window, not a
+// It runs every few hours (pollInterval in main). The feed is a window, not a
 // stream: each poll re-reads the last several days, and the release group
 // unique constraint makes overlapping windows free (SPEC.md D15). A missed
 // poll costs nothing as long as the next one happens inside the window.
@@ -174,7 +174,7 @@ const (
 // failure that survived the client's own retries and then a five-minute wait
 // is an outage, and ListenBrainz is a free community service — polling it
 // every five minutes through its outage would be bad manners for no gain: the
-// feed is daily and read with a 7-day window, so waiting loses nothing.
+// feed is read with a 7-day window, so waiting loses nothing.
 func (p *Poller) nextPollIn(consecutiveFailures int) time.Duration {
 	if consecutiveFailures <= 0 {
 		return p.interval

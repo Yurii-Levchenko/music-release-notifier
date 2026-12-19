@@ -41,10 +41,14 @@ import (
 // change week to week, so a generous window costs nothing and saves a lot.
 const searchCacheTTL = 7 * 24 * time.Hour
 
-// pollInterval is how often the release feed is read. Daily is enough: the feed
-// is a window, not a stream, and the poller looks back seven days (SPEC.md D15),
-// so a missed run costs nothing as long as the next one lands inside the window.
-const pollInterval = 24 * time.Hour
+// pollInterval is how often the release feed is read. It was a day, and that
+// was enough for correctness — the poller looks back seven days (SPEC.md D15),
+// so a missed run costs nothing — but not for the person waiting: everything
+// found arrived as one burst at the same hour, and the shadow comparison showed
+// releases sitting in the feed for up to 22 hours first (C56). Three hours is
+// the same cadence the shadow worker already reads the feed at, and the unique
+// constraints make the repeated sightings free.
+const pollInterval = 3 * time.Hour
 
 // A claimed notification is hidden for this long. If the process dies mid-send,
 // the row becomes due again after it rather than needing a cleanup job.
@@ -193,7 +197,9 @@ func run() error {
 		bot.ReportProgressTo(botHealth.Beat)
 		bot.WithMetrics(appMetrics)
 	}
-	pollerHealth := healthReg.Register("poller", 26*time.Hour)
+	// Two missed polls and an hour to spare. It was 26h for a daily poller;
+	// left there, a poller that had stopped would hide for a day.
+	pollerHealth := healthReg.Register("poller", 7*time.Hour)
 	releasePoller.ReportProgressTo(pollerHealth.Beat)
 	releasePoller.WithMetrics(appMetrics)
 	releasePoller.WithCatchUp(storage.NewReleases(pool))
