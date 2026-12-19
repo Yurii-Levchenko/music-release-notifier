@@ -155,16 +155,11 @@ func (n *Notifier) sendPreview(ctx context.Context, chatID int64, replyTo int, r
 	if title == "" {
 		title = rel.Title
 	}
-	caption := "🎧 30 секунд"
-	if rel.AppleMusicURL != "" {
-		// Apple's terms tie a preview to a link back to the release.
-		caption += " · " + link(rel.AppleMusicURL, "Apple Music")
-	}
+	// No caption: the player already shows the artist and the track, and
+	// the Apple Music link is one message up, in the release itself.
 	_, err = n.client.api.SendAudio(ctx, &telego.SendAudioParams{
 		ChatID:              telego.ChatID{ID: chatID},
 		Audio:               telego.InputFile{File: tu.NameReader(bytes.NewReader(audio), "preview.m4a")},
-		Caption:             caption,
-		ParseMode:           telego.ModeHTML,
 		Performer:           rel.ArtistName,
 		Title:               title,
 		DisableNotification: true,
