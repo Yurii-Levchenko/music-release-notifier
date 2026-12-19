@@ -448,3 +448,45 @@ func TestAppleMusicSearchEncodesSpacesAsPercent20(t *testing.T) {
 		t.Fatalf("appleMusicSearchURL = %s, want %s", got, want)
 	}
 }
+
+// When Apple knows the release, its button lands on the release (D19), even
+// for an artist MusicBrainz has no Apple link for.
+func TestAppleButtonGoesToTheReleaseWhenAppleKnowsIt(t *testing.T) {
+	const page = "https://music.apple.com/us/album/play-with-the-voice-single/6842484592"
+	got := formatRelease(notify.Release{
+		ArtistName: "Armin van Buuren", Title: "Play With The Voice", PrimaryType: "Single",
+		AppleMusicURL: page,
+		Links:         notify.ArtistLinks{Spotify: "https://open.spotify.com/artist/x"},
+	}, testClock)
+	if !strings.Contains(got, `href="`+page+`">Apple Music`) {
+		t.Errorf("Apple button does not go to the release page:\n%s", got)
+	}
+	if strings.Contains(got, "music.apple.com/search") {
+		t.Errorf("still searching Apple although the release page is known:\n%s", got)
+	}
+}
+
+func TestExplicitAndTrackCountAreShown(t *testing.T) {
+	got := formatRelease(notify.Release{
+		ArtistName: "Snoop Dogg", Title: "Oh Christmas Trees", PrimaryType: "EP",
+		Explicit: true, TrackCount: 9,
+	}, testClock)
+	if !strings.Contains(got, "Oh Christmas Trees</b> 🅴") || !strings.Contains(got, "EP · 9 треків") {
+		t.Errorf("explicit mark or track count missing:\n%s", got)
+	}
+	clean := formatRelease(notify.Release{ArtistName: "A", Title: "T", PrimaryType: "Single", TrackCount: 1}, testClock)
+	if strings.Contains(clean, "🅴") || strings.Contains(clean, "трек") {
+		t.Errorf("a clean single with one track should show neither:\n%s", clean)
+	}
+}
+
+func TestTrackCountPlural(t *testing.T) {
+	for n, want := range map[int]string{
+		0: "", 1: "", 2: "2 треки", 4: "4 треки", 5: "5 треків", 11: "11 треків",
+		12: "12 треків", 21: "21 трек", 22: "22 треки", 24: "24 треки", 25: "25 треків",
+	} {
+		if got := trackCountLabel(n); got != want {
+			t.Errorf("trackCountLabel(%d) = %q, want %q", n, got, want)
+		}
+	}
+}

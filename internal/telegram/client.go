@@ -321,9 +321,16 @@ func formatRelease(rel notify.Release, now time.Time) string {
 		b.WriteString(html.EscapeString(trimRunes(rel.Title, maxTitleRunes)))
 		b.WriteString("</b>")
 	}
+	if rel.Explicit {
+		b.WriteString(" 🅴")
+	}
 
 	b.WriteString("\n")
 	b.WriteString(html.EscapeString(releaseTypeLabel(rel.PrimaryType)))
+	if tracks := trackCountLabel(rel.TrackCount); tracks != "" {
+		b.WriteString(" · ")
+		b.WriteString(tracks)
+	}
 	if !rel.ReleaseDate.IsZero() {
 		b.WriteString(" · ")
 		b.WriteString(rel.ReleaseDate.Format("02.01.2006"))
@@ -376,7 +383,14 @@ func listenRow(rel notify.Release) string {
 	if showAll || l.YouTube != "" {
 		parts = append(parts, link(youTubeSearchURL(query), "YouTube"))
 	}
-	if showAll || l.AppleMusic != "" {
+	// Apple's own page for the release when Apple knows it (D19): the one
+	// platform where we can land on the release itself rather than a search.
+	// Shown whatever the artist links say — Apple listing the release is
+	// better evidence than MusicBrainz listing the artist.
+	switch {
+	case rel.AppleMusicURL != "":
+		parts = append(parts, link(rel.AppleMusicURL, "Apple Music"))
+	case showAll || l.AppleMusic != "":
 		parts = append(parts, link(appleMusicSearchURL(query), "Apple Music"))
 	}
 	if len(parts) == 0 {
@@ -429,6 +443,24 @@ func appleMusicSearchURL(query string) string {
 
 func link(href, label string) string {
 	return `<a href="` + html.EscapeString(href) + `">` + html.EscapeString(label) + `</a>`
+}
+
+// trackCountLabel is "9 треків", with the Ukrainian plural. Empty for 0 and 1:
+// unknown, and "1 трек" on a single says nothing the type does not.
+func trackCountLabel(n int) string {
+	if n <= 1 {
+		return ""
+	}
+	word := "треків"
+	if n%100 < 11 || n%100 > 14 {
+		switch n % 10 {
+		case 1:
+			word = "трек"
+		case 2, 3, 4:
+			word = "треки"
+		}
+	}
+	return fmt.Sprintf("%d %s", n, word)
 }
 
 func releaseTypeLabel(t string) string {
