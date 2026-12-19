@@ -154,14 +154,16 @@ func TestArtistSongsReadsTracks(t *testing.T) {
 		{"wrapperType":"track","trackId":6841847160,"artistId":1,"trackName":"Orange juice",
 		 "artistName":"aimyon","releaseDate":"2026-12-16T08:00:00Z","collectionId":6841847154,
 		 "collectionName":"Smile Week","trackViewUrl":"https://music.apple.com/us/song/orange-juice/6841847160?uo=4",
-		 "artworkUrl100":"https://a.mzstatic.com/x/100x100bb.jpg","trackExplicitness":"notExplicit"}]}`)
+		 "artworkUrl100":"https://a.mzstatic.com/x/100x100bb.jpg","trackExplicitness":"notExplicit",
+		 "discNumber":1,"trackNumber":4,"previewUrl":"https://audio-ssl.itunes.apple.com/p/x.m4a"}]}`)
 	songs, err := c.ArtistSongs(context.Background(), "1")
 	if err != nil || len(songs) != 1 {
 		t.Fatalf("songs %+v, err %v", songs, err)
 	}
 	s := songs[0]
 	if s.TrackID != 6841847160 || s.CollectionID != 6841847154 || s.AlbumTitle != "Smile Week" ||
-		s.URL != "https://music.apple.com/us/song/orange-juice/6841847160" || s.Explicit {
+		s.URL != "https://music.apple.com/us/song/orange-juice/6841847160" || s.Explicit ||
+		s.DiscNumber != 1 || s.TrackNumber != 4 || s.PreviewURL != "https://audio-ssl.itunes.apple.com/p/x.m4a" {
 		t.Errorf("song %+v", s)
 	}
 	if !strings.Contains(*query, "entity=song") {

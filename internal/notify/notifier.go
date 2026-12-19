@@ -39,6 +39,11 @@ type Release struct {
 	// the date that album is due. Empty for everything else.
 	FromAlbum     string
 	FromAlbumDate time.Time
+	// PreviewURL is Apple's 30-second clip of PreviewTitle, a track on the
+	// release (D21). Empty when Apple has none; a channel that cannot play
+	// audio ignores it.
+	PreviewURL   string
+	PreviewTitle string
 
 	// Links are the artist's own destinations. Empty is normal: they are
 	// looked up once per artist, and an artist subscribed to before that
@@ -74,13 +79,32 @@ type Recipient struct {
 	Address string
 }
 
+// Delivered is what a channel reports about a message it delivered.
+type Delivered struct {
+	// Ref is the channel's handle on the message, for Update. Opaque to the
+	// domain, like Recipient.Address; empty when the channel keeps none.
+	Ref string
+	// Preview reports that the release's preview went out with it.
+	Preview bool
+}
+
 // Notifier delivers one release to one recipient.
 type Notifier interface {
 	// Kind matches channels.kind in the database.
 	Kind() string
-	// Send returns nil on delivery. On failure it should return a *DeliveryError
-	// so the outbox can decide retry-vs-drop without inspecting channel errors.
-	Send(ctx context.Context, to Recipient, rel Release) error
+	// Send returns what was delivered. On failure it should return a
+	// *DeliveryError so the outbox can decide retry-vs-drop without inspecting
+	// channel errors.
+	Send(ctx context.Context, to Recipient, rel Release) (Delivered, error)
+}
+
+// Updater is a channel that can rewrite a message it delivered (D21): the
+// first source to see a release is usually not the one with its cover, link
+// and preview, and a second message for the same release would be noise.
+type Updater interface {
+	// Update makes the message was refers to show rel, and sends the preview
+	// if it did not go out before. Errors are *DeliveryError, as for Send.
+	Update(ctx context.Context, to Recipient, was Delivered, rel Release) (Delivered, error)
 }
 
 // Disposition tells the outbox what to do about a failure. This is the entire

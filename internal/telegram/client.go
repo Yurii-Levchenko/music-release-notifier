@@ -10,6 +10,7 @@ import (
 	"html"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -27,8 +28,10 @@ import (
 // Client is a thin wrapper over the Bot API. It exists so the notifier and the
 // bot worker can share one connection and one error-classification path.
 type Client struct {
-	api     *telego.Bot
-	log     *slog.Logger
+	api *telego.Bot
+	log *slog.Logger
+	// http downloads previews (D21); the Bot API has its own transport.
+	http    *http.Client
 	metrics *metrics.Metrics
 	// self is filled by Init and used for logging and deep links.
 	self *telego.User
@@ -42,7 +45,8 @@ func NewClient(token string, log *slog.Logger) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create telegram bot: %w", err)
 	}
-	return &Client{api: api, log: log, metrics: metrics.Nop()}, nil
+	return &Client{api: api, log: log, metrics: metrics.Nop(),
+		http: &http.Client{Timeout: previewTimeout}}, nil
 }
 
 // newHTTPClient is the transport for every Bot API call.
@@ -101,7 +105,13 @@ func (c *Client) Username() string {
 // artist names like "Panic! At The Disco". HTML needs three characters and the
 // standard library already escapes them correctly.
 func (c *Client) SendHTML(ctx context.Context, chatID int64, text string) error {
-	_, err := c.api.SendMessage(ctx, &telego.SendMessageParams{
+	_, err := c.sendText(ctx, chatID, text)
+	return err
+}
+
+// sendText sends a text message and returns its id.
+func (c *Client) sendText(ctx context.Context, chatID int64, text string) (int, error) {
+	msg, err := c.api.SendMessage(ctx, &telego.SendMessageParams{
 		ChatID:    telego.ChatID{ID: chatID},
 		Text:      text,
 		ParseMode: telego.ModeHTML,
@@ -109,19 +119,27 @@ func (c *Client) SendHTML(ctx context.Context, chatID int64, text string) error 
 			IsDisabled: true,
 		},
 	})
-	return c.observe(err)
+	return messageID(msg), c.observe(err)
 }
 
-// SendPhotoHTML sends a photo by URL with an HTML caption. Telegram fetches the
-// image itself, so we never download it.
-func (c *Client) SendPhotoHTML(ctx context.Context, chatID int64, photoURL, caption string) error {
-	_, err := c.api.SendPhoto(ctx, &telego.SendPhotoParams{
+// sendPhoto sends a photo by URL with an HTML caption and returns the
+// message's id. Telegram fetches the image itself: the server reaches Apple's
+// CDN, but not archive.org, where Cover Art Archive sends it (D21).
+func (c *Client) sendPhoto(ctx context.Context, chatID int64, photoURL, caption string) (int, error) {
+	msg, err := c.api.SendPhoto(ctx, &telego.SendPhotoParams{
 		ChatID:    telego.ChatID{ID: chatID},
 		Photo:     telego.InputFile{URL: photoURL},
 		Caption:   caption,
 		ParseMode: telego.ModeHTML,
 	})
-	return c.observe(err)
+	return messageID(msg), c.observe(err)
+}
+
+func messageID(msg *telego.Message) int {
+	if msg == nil {
+		return 0
+	}
+	return msg.MessageID
 }
 
 // SetCommands registers the command list so it shows up in the client's menu.
@@ -156,22 +174,30 @@ func (n *Notifier) Kind() string { return "telegram" }
 // Send delivers one release to one chat. Address is the numeric chat id as a
 // string: a bot cannot address an @username (SPEC C1), and telego's own docs
 // say the same.
-func (n *Notifier) Send(ctx context.Context, to notify.Recipient, rel notify.Release) error {
+func (n *Notifier) Send(ctx context.Context, to notify.Recipient, rel notify.Release) (notify.Delivered, error) {
 	chatID, err := parseChatID(to.Address)
 	if err != nil {
 		// A malformed address is our data problem, not a delivery failure.
-		return &notify.DeliveryError{Disposition: notify.BadMessage, Err: err}
+		return notify.Delivered{}, &notify.DeliveryError{Disposition: notify.BadMessage, Err: err}
 	}
 
 	body := formatRelease(rel, n.now())
 
 	// Roughly a quarter of releases have no cover art (SPEC C27b), so the
 	// text-only path is normal operation, not a rare fallback.
+	var m sent
 	if rel.CoverURL == "" {
-		return n.client.SendHTML(ctx, chatID, body)
+		m.id, err = n.client.sendText(ctx, chatID, body)
+	} else {
+		m, err = n.sendWithCover(ctx, chatID, rel, body)
 	}
-
-	return n.sendWithCover(ctx, chatID, rel, body)
+	if err != nil {
+		return notify.Delivered{}, err
+	}
+	return notify.Delivered{
+		Ref:     m.ref(),
+		Preview: n.sendPreview(ctx, chatID, m.id, rel),
+	}, nil
 }
 
 // coverFetchRetryDelay is how long to wait before asking Telegram to fetch the
@@ -190,18 +216,18 @@ const coverFetchRetryDelay = 3 * time.Second
 // URL is malformed" are both 400s and both classified BadMessage, but only the
 // first is worth another try. Treating them the same silently downgraded a
 // release to a text-only message because archive.org was slow for two seconds.
-func (n *Notifier) sendWithCover(ctx context.Context, chatID int64, rel notify.Release, body string) error {
-	err := n.client.SendPhotoHTML(ctx, chatID, rel.CoverURL, body)
+func (n *Notifier) sendWithCover(ctx context.Context, chatID int64, rel notify.Release, body string) (sent, error) {
+	id, err := n.client.sendPhoto(ctx, chatID, rel.CoverURL, body)
 	if err == nil {
 		n.client.metrics.CoverSends.WithLabelValues("ok").Inc()
-		return nil
+		return sent{id: id, photo: true}, nil
 	}
 
 	if !isRejected(err) {
 		// Not a caption or image problem at all — a rate limit, an outage, a
 		// dead chat. That belongs to the outbox, which will retry the whole
 		// notification rather than quietly dropping the cover.
-		return err
+		return sent{}, err
 	}
 
 	if isCoverFetchFailure(err) {
@@ -209,19 +235,19 @@ func (n *Notifier) sendWithCover(ctx context.Context, chatID int64, rel notify.R
 			"release_id", rel.ID, "err", err)
 
 		if sleepErr := sleepCtx(ctx, coverFetchRetryDelay); sleepErr != nil {
-			return sleepErr
+			return sent{}, sleepErr
 		}
 
-		retryErr := n.client.SendPhotoHTML(ctx, chatID, rel.CoverURL, body)
+		id, retryErr := n.client.sendPhoto(ctx, chatID, rel.CoverURL, body)
 		if retryErr == nil {
 			n.client.metrics.CoverSends.WithLabelValues("retried_ok").Inc()
-			return nil
+			return sent{id: id, photo: true}, nil
 		}
 		if !isRejected(retryErr) {
 			// The second try failed for a different reason. Sending text now
 			// would walk into the same rate limit, or repeat a message that a
 			// timed-out request may already have delivered.
-			return retryErr
+			return sent{}, retryErr
 		}
 		n.client.log.Warn("cover still unavailable on the second try, sending text",
 			"release_id", rel.ID)
@@ -230,7 +256,8 @@ func (n *Notifier) sendWithCover(ctx context.Context, chatID int64, rel notify.R
 	// A malformed URL, or a fetch that failed twice. The notification must not
 	// be lost over a missing picture.
 	n.client.metrics.CoverSends.WithLabelValues("degraded_to_text").Inc()
-	return n.client.SendHTML(ctx, chatID, body)
+	id, err = n.client.sendText(ctx, chatID, body)
+	return sent{id: id}, err
 }
 
 // isRejected reports whether Telegram refused this particular message, so that

@@ -129,6 +129,9 @@ type lookupResponse struct {
 		TrackName         string `json:"trackName"`
 		TrackViewURL      string `json:"trackViewUrl"`
 		TrackExplicitness string `json:"trackExplicitness"`
+		DiscNumber        int    `json:"discNumber"`
+		TrackNumber       int    `json:"trackNumber"`
+		PreviewURL        string `json:"previewUrl"`
 	} `json:"results"`
 }
 
@@ -179,6 +182,11 @@ type Song struct {
 	URL          string
 	ArtworkURL   string
 	Explicit     bool
+	// DiscNumber and TrackNumber place it on its album; PreviewURL is Apple's
+	// 30-second preview, an .m4a, empty when Apple has none.
+	DiscNumber  int
+	TrackNumber int
+	PreviewURL  string
 }
 
 // ArtistSongs returns an artist's most recent tracks. The album lookup cannot
@@ -210,6 +218,9 @@ func (c *Client) ArtistSongs(ctx context.Context, artistID string) ([]Song, erro
 			URL:          cleanURL(r.TrackViewURL),
 			ArtworkURL:   artwork(r.Artwork100, 1200),
 			Explicit:     r.TrackExplicitness == "explicit",
+			DiscNumber:   r.DiscNumber,
+			TrackNumber:  r.TrackNumber,
+			PreviewURL:   r.PreviewURL,
 		})
 	}
 	return out, nil

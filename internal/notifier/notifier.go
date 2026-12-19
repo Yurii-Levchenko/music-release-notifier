@@ -74,7 +74,10 @@ const (
 type Queue interface {
 	Claim(ctx context.Context, limit int) ([]storage.Pending, error)
 	Unclaim(ctx context.Context, ids []int64, delay time.Duration) error
-	MarkSent(ctx context.Context, id int64) error
+	MarkSent(ctx context.Context, id int64, ref string, previewSent bool) error
+	ClaimRefresh(ctx context.Context, limit int) ([]storage.Pending, error)
+	MarkRefreshed(ctx context.Context, id int64, ref string, previewSent bool) error
+	DropRefresh(ctx context.Context, id int64) error
 	Retry(ctx context.Context, id int64, attempts int, retryAfter time.Duration, reason string) (gaveUp bool, err error)
 	Fail(ctx context.Context, id int64, reason string) error
 	DropRecipient(ctx context.Context, userID int64, reason string) error
@@ -223,7 +226,9 @@ func (n *Notifier) drainOnce(ctx context.Context) (int, time.Duration, error) {
 		return 0, 0, err
 	}
 	if len(batch) == 0 {
-		return 0, 0, nil
+		// New notifications first; updates of delivered ones only when there
+		// are none waiting.
+		return n.refreshOnce(ctx)
 	}
 
 	n.forgetIdleChats()
@@ -342,31 +347,7 @@ func (n *Notifier) deliver(ctx context.Context, p *storage.Pending) (outcome, ti
 	defer cancelSend()
 
 	start := n.now()
-	sendErr := channel.Send(sendCtx, notify.Recipient{
-		UserID:  p.UserID,
-		Kind:    channel.Kind(),
-		Address: strconv.FormatInt(p.ChatID, 10),
-	}, notify.Release{
-		ID:          p.ReleaseID,
-		ArtistName:  p.ArtistName,
-		Title:       p.Title,
-		PrimaryType: p.PrimaryType,
-		ReleaseDate: p.ReleaseDate,
-		CoverURL:    p.CoverURL,
-		InfoURL:     p.InfoURL,
-
-		AppleMusicURL: p.AppleMusicURL,
-		Explicit:      p.Explicit,
-		TrackCount:    p.TrackCount,
-		FromAlbum:     p.FromAlbum,
-		FromAlbumDate: p.FromAlbumDate,
-		Links: notify.ArtistLinks{
-			Spotify:    p.Spotify,
-			YouTube:    p.YouTube,
-			AppleMusic: p.AppleMusic,
-			Instagram:  p.Instagram,
-		},
-	})
+	delivered, sendErr := channel.Send(sendCtx, recipient(p, channel), release(p))
 	n.lastSent[p.ChatID] = n.now()
 
 	// Started only now that the send is over. It used to start before the
@@ -380,7 +361,7 @@ func (n *Notifier) deliver(ctx context.Context, p *storage.Pending) (outcome, ti
 
 	if sendErr == nil {
 		n.metrics.Notifications.WithLabelValues("sent", kindLabel(p)).Inc()
-		if err := n.queue.MarkSent(rec, p.ID); err != nil {
+		if err := n.queue.MarkSent(rec, p.ID, delivered.Ref, delivered.Preview); err != nil {
 			// The message went out. Failing to record that means it will be sent
 			// again when the lease expires — worth an error, not a retry.
 			log.Error("delivered but could not mark sent", "err", err)
@@ -469,4 +450,107 @@ func kindLabel(p *storage.Pending) string {
 		return "catch_up"
 	}
 	return "release"
+}
+
+func recipient(p *storage.Pending, channel notify.Notifier) notify.Recipient {
+	return notify.Recipient{
+		UserID:  p.UserID,
+		Kind:    channel.Kind(),
+		Address: strconv.FormatInt(p.ChatID, 10),
+	}
+}
+
+func release(p *storage.Pending) notify.Release {
+	return notify.Release{
+		ID:          p.ReleaseID,
+		ArtistName:  p.ArtistName,
+		Title:       p.Title,
+		PrimaryType: p.PrimaryType,
+		ReleaseDate: p.ReleaseDate,
+		CoverURL:    p.CoverURL,
+		InfoURL:     p.InfoURL,
+
+		AppleMusicURL: p.AppleMusicURL,
+		Explicit:      p.Explicit,
+		TrackCount:    p.TrackCount,
+		FromAlbum:     p.FromAlbum,
+		FromAlbumDate: p.FromAlbumDate,
+		PreviewURL:    p.PreviewURL,
+		PreviewTitle:  p.PreviewTitle,
+		Links: notify.ArtistLinks{
+			Spotify:    p.Spotify,
+			YouTube:    p.YouTube,
+			AppleMusic: p.AppleMusic,
+			Instagram:  p.Instagram,
+		},
+	}
+}
+
+// refreshOnce updates delivered messages whose release has learned something
+// they lack (D21): an Apple cover, link or preview that arrived hours after
+// the message did. An update is a nicety — the notification itself is out —
+// so a failure is logged and at most retried, never escalated.
+func (n *Notifier) refreshOnce(ctx context.Context) (int, time.Duration, error) {
+	channel, chErr := n.channels.For("telegram")
+	if chErr != nil {
+		// No channel to update on; deliver logs that once per send already.
+		return 0, 0, nil //nolint:nilerr // nothing to update is not a failed drain
+	}
+	updater, ok := channel.(notify.Updater)
+	if !ok {
+		return 0, 0, nil
+	}
+	batch, err := n.queue.ClaimRefresh(ctx, batchSize)
+	if err != nil || len(batch) == 0 {
+		return 0, 0, err
+	}
+	n.log.Info("updating delivered notifications", "claimed", len(batch))
+
+	for i := range batch {
+		p := &batch[i]
+		if err := n.waitForSlot(ctx, p.ChatID); err != nil {
+			// Shutting down. The lease brings the rest back.
+			return i, 0, ctx.Err()
+		}
+		log := n.log.With("notification_id", p.ID, "chat_id", p.ChatID)
+
+		sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+		delivered, upErr := updater.Update(sendCtx, recipient(p, channel), notify.Delivered{
+			Ref: p.MessageRef, Preview: p.PreviewSent,
+		}, release(p))
+		cancelSend()
+		n.lastSent[p.ChatID] = n.now()
+
+		rec, cancelRec := recordContext(ctx)
+		if upErr == nil {
+			n.metrics.MessageUpdates.WithLabelValues("ok").Inc()
+			if err := n.queue.MarkRefreshed(rec, p.ID, delivered.Ref, delivered.Preview); err != nil {
+				log.Error("updated but could not record it", "err", err)
+			} else {
+				log.Info("notification updated", "artist", p.ArtistName, "title", p.Title,
+					"preview", delivered.Preview)
+			}
+			cancelRec()
+			continue
+		}
+
+		disposition, retryAfter := notify.DispositionOf(upErr)
+		if disposition == notify.Transient {
+			n.metrics.MessageUpdates.WithLabelValues("retry").Inc()
+			// The lease brings it back, up to maxRefreshAttempts.
+			log.Warn("could not update a notification, will retry", "err", upErr)
+			cancelRec()
+			if retryAfter > 0 {
+				return i + 1, retryAfter, nil
+			}
+			continue
+		}
+		n.metrics.MessageUpdates.WithLabelValues("dropped").Inc()
+		log.Warn("could not update a notification, leaving it as delivered", "err", upErr)
+		if err := n.queue.DropRefresh(rec, p.ID); err != nil {
+			log.Error("could not drop the update", "err", err)
+		}
+		cancelRec()
+	}
+	return len(batch), 0, nil
 }
