@@ -98,6 +98,13 @@ func run() error {
 	if err := storage.Migrate(ctx, pool, log); err != nil {
 		return err
 	}
+	// Before any worker starts: Apple has to find the releases ListenBrainz
+	// already announced, or it would announce them again (SPEC.md D18).
+	if n, err := storage.NewReleases(pool).BackfillMatchKeys(ctx); err != nil {
+		return fmt.Errorf("backfill match keys: %w", err)
+	} else if n > 0 {
+		log.Info("gave existing releases a match key", "releases", n)
+	}
 
 	// A private registry rather than prometheus.DefaultRegisterer. The default
 	// one is global state that any imported library can write to, and the Go
@@ -270,10 +277,12 @@ func run() error {
 
 	g.Go(func() error { return releasePoller.Run(gctx) })
 
-	// Apple's catalog on trial next to ListenBrainz (SPEC.md D17). It writes
-	// down what each source shows and sends nothing. Not in the health
-	// registry: a measurement that stalls is not an outage.
-	comparison := shadow.New(itunes.New(), lb, storage.NewSightings(pool), log)
+	// Apple's catalog next to ListenBrainz. Since D18 it is a second release
+	// source as well as a measurement: the releases table deduplicates the two.
+	// Not in the health registry: ListenBrainz alone still covers every
+	// artist, so a stalled Apple pass is degraded, not down.
+	comparison := shadow.New(itunes.New(), lb, storage.NewSightings(pool), log).
+		WithRecorder(storage.NewReleases(pool))
 	g.Go(func() error {
 		comparison.Run(gctx)
 		return nil

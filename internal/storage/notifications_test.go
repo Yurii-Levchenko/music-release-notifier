@@ -885,3 +885,28 @@ func TestCollaborationReachesEveryCreditedArtistsFollowers(t *testing.T) {
 		}
 	}
 }
+
+// A release only Apple knows has no MusicBrainz page; its link goes to Apple.
+func TestClaimLinksAnAppleOnlyReleaseToApple(t *testing.T) {
+	ctx, tx := testTx(t)
+	f := outboxFixtures(ctx, t, tx, -999000131,
+		"aaaa1111-0000-4000-8000-000000000131", "bbbb1111-0000-4000-8000-000000000131")
+	const page = "https://music.apple.com/us/album/easy-single/131"
+	if _, err := tx.Exec(ctx, `
+		UPDATE releases r SET release_group_mbid = NULL, apple_collection_id = 131, apple_url = $2
+		FROM notifications n WHERE n.id = $1 AND r.id = n.release_id`, f.notifID, page); err != nil {
+		t.Fatalf("make the release Apple-only: %v", err)
+	}
+
+	batch, err := storage.NewNotifications(tx, 5*time.Minute, 5).Claim(ctx, outboxLimit)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	got := find(batch, f.notifID)
+	if got == nil {
+		t.Fatal("the Apple-only release was not claimed")
+	}
+	if got.InfoURL != page || got.ReleaseGroupMBID != "" {
+		t.Fatalf("InfoURL %q, group %q — want the Apple page and no group", got.InfoURL, got.ReleaseGroupMBID)
+	}
+}

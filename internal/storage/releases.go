@@ -22,9 +22,15 @@ type Releases struct {
 
 func NewReleases(db DB) *Releases { return &Releases{db: db} }
 
-// NewRelease is a release the poller wants to record.
+// NewRelease is a release a source wants to record.
+//
+// It carries the identity of whichever source saw it: a MusicBrainz release
+// group (ListenBrainz), an Apple collection, or both. One is required.
 type NewRelease struct {
 	ReleaseGroupMBID string
+	// AppleCollectionID and AppleURL are Apple's identity and page for it.
+	AppleCollectionID int64
+	AppleURL          string
 	// ArtistMBID is the artist the release is filed under.
 	ArtistMBID string
 	// CreditedMBIDs is everybody credited on it, so that a collaboration
@@ -88,9 +94,15 @@ func (r *Releases) TrackedArtistMBIDs(ctx context.Context) (map[string]struct{},
 // Both writes happen in one transaction. A release recorded without its
 // notifications would be silently swallowed forever, because the next poll
 // would see the release group as already known and fan out nothing.
+//
+// A release seen by both sources is one row (SPEC D18). Which of them comes
+// first decides nothing: the second finds the first's row, adds its own id to
+// it and announces nothing. The lookup and the insert run under an advisory
+// lock on the match key, so two workers seeing one release at the same moment
+// take turns instead of both inserting.
 func (r *Releases) Record(ctx context.Context, rel NewRelease, notify bool) (FanOut, error) {
-	if rel.ReleaseGroupMBID == "" || rel.ArtistMBID == "" {
-		return FanOut{}, errors.New("storage: release needs both a release group and an artist")
+	if (rel.ReleaseGroupMBID == "" && rel.AppleCollectionID == 0) || rel.ArtistMBID == "" {
+		return FanOut{}, errors.New("storage: release needs a source id and an artist")
 	}
 
 	tx, err := r.db.Begin(ctx)
@@ -99,25 +111,28 @@ func (r *Releases) Record(ctx context.Context, rel NewRelease, notify bool) (Fan
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var out FanOut
-	err = tx.QueryRow(ctx, `
-		INSERT INTO releases
-			(release_group_mbid, artist_mbid, title, primary_type, release_date, cover_url, dedup_key)
-		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7)
-		ON CONFLICT (release_group_mbid) DO NOTHING
-		RETURNING id`,
-		rel.ReleaseGroupMBID, rel.ArtistMBID, rel.Title, rel.PrimaryType,
-		rel.ReleaseDate, rel.CoverURL, DedupKey(rel),
-	).Scan(&out.ReleaseID)
-
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		// Already known. Nothing to announce; the previous sighting did that.
-		return FanOut{Created: false}, tx.Commit(ctx)
-	case err != nil:
-		return FanOut{}, fmt.Errorf("insert release %s: %w", rel.ReleaseGroupMBID, err)
+	key := MatchKey(rel.Title)
+	if key != nil {
+		if _, err := tx.Exec(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended('release:' || $1, 0))`, *key); err != nil {
+			return FanOut{}, fmt.Errorf("lock release %s: %w", describe(rel), err)
+		}
 	}
-	out.Created = true
+
+	known, err := r.findSame(ctx, tx, rel, key)
+	if err != nil {
+		return FanOut{}, err
+	}
+	if known != 0 {
+		// Already known, from this source or the other. Nothing to announce;
+		// the first sighting did that.
+		return FanOut{Created: false}, r.enrichAndCommit(ctx, tx, known, rel)
+	}
+
+	out, err := insertRelease(ctx, tx, rel, key)
+	if err != nil {
+		return FanOut{}, err
+	}
 
 	if !notify {
 		return out, tx.Commit(ctx)
@@ -132,8 +147,8 @@ func (r *Releases) Record(ctx context.Context, rel NewRelease, notify bool) (Fan
 	// the release is lost for good if they unblock.
 	//
 	// Everybody credited counts, not only the artist the release is filed
-	// under: the release group is recorded once, so a follower missed here is
-	// missed for good. DISTINCT ON keeps it to one row for somebody who follows
+	// under: the release is recorded once, so a follower missed here is missed
+	// for good. DISTINCT ON keeps it to one row for somebody who follows
 	// several of them, about the main artist if they follow that one and
 	// otherwise the first credited one.
 	tag, err := tx.Exec(ctx, `
@@ -145,11 +160,113 @@ func (r *Releases) Record(ctx context.Context, rel NewRelease, notify bool) (Fan
 		ON CONFLICT (user_id, release_id) DO NOTHING`,
 		out.ReleaseID, creditedArtists(rel))
 	if err != nil {
-		return FanOut{}, fmt.Errorf("fan out release %s: %w", rel.ReleaseGroupMBID, err)
+		return FanOut{}, fmt.Errorf("fan out release %s: %w", describe(rel), err)
 	}
 	out.Notified = int(tag.RowsAffected())
 
 	return out, tx.Commit(ctx)
+}
+
+// sameReleaseWindow is how far apart two sources' dates for one release may
+// be. Apple and MusicBrainz are usually the same day; a week also keeps a
+// same-titled album months after its single from being taken for it.
+const sameReleaseWindow = 7
+
+// findSame returns the row that already stands for this release, or 0.
+//
+// First by this source's own id — the usual case, since every pass re-reads a
+// seven-day window. Then by the match key: a row whose title reduces to the
+// same thing, crediting one of the same artists, dated within a week. Such a
+// row is this release unless it already carries a different id from the same
+// source — two MusicBrainz release groups, which are two releases (D7). Two
+// Apple collections are not: Apple lists a clean and an explicit edition, or a
+// deluxe, as separate collections of one release.
+func (r *Releases) findSame(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) (int64, error) {
+	var id int64
+	err := tx.QueryRow(ctx, `
+		SELECT id FROM releases
+		WHERE ($1 <> '' AND release_group_mbid = NULLIF($1, '')::uuid)
+		   OR ($2::bigint <> 0 AND apple_collection_id = $2::bigint)
+		LIMIT 1`,
+		rel.ReleaseGroupMBID, rel.AppleCollectionID).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("find release %s: %w", describe(rel), err)
+	}
+	if key == nil {
+		return 0, nil
+	}
+
+	fromListenBrainz := rel.ReleaseGroupMBID != ""
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM releases
+		WHERE match_key = $1
+		  AND artist_mbid = ANY($2::uuid[])
+		  AND release_date BETWEEN $3::date - $4::int AND $3::date + $4::int
+		  AND (NOT $5 OR release_group_mbid IS NULL)
+		ORDER BY abs(release_date - $3::date), id
+		LIMIT 1`,
+		*key, creditedArtists(rel), rel.ReleaseDate, sameReleaseWindow, fromListenBrainz).Scan(&id)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("find release by match key %s: %w", describe(rel), err)
+	}
+	return id, nil
+}
+
+func (r *Releases) enrichAndCommit(ctx context.Context, tx pgx.Tx, id int64, rel NewRelease) error {
+	if err := r.enrich(ctx, tx, id, rel); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// insertRelease records a release nobody has seen yet.
+func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) (FanOut, error) {
+	out := FanOut{Created: true}
+	err := tx.QueryRow(ctx, `
+		INSERT INTO releases
+			(release_group_mbid, apple_collection_id, apple_url, artist_mbid, title,
+			 primary_type, release_date, cover_url, dedup_key, match_key)
+		VALUES (NULLIF($1, '')::uuid, NULLIF($2::bigint, 0), NULLIF($3, ''), $4, $5,
+		        $6, $7, NULLIF($8, ''), $9, $10)
+		RETURNING id`,
+		rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.ArtistMBID, rel.Title,
+		rel.PrimaryType, rel.ReleaseDate, rel.CoverURL, DedupKey(rel), key,
+	).Scan(&out.ReleaseID)
+	if err != nil {
+		return FanOut{}, fmt.Errorf("insert release %s: %w", describe(rel), err)
+	}
+	return out, nil
+}
+
+// enrich adds what this source knows and the row lacks. Never overwrites:
+// whichever source saw a release first owns its title and date.
+func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelease) error {
+	_, err := tx.Exec(ctx, `
+		UPDATE releases SET
+			release_group_mbid  = COALESCE(release_group_mbid, NULLIF($2, '')::uuid),
+			apple_collection_id = COALESCE(apple_collection_id, NULLIF($3::bigint, 0)),
+			apple_url           = COALESCE(apple_url, NULLIF($4, '')),
+			cover_url           = COALESCE(cover_url, NULLIF($5, ''))
+		WHERE id = $1`,
+		id, rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.CoverURL)
+	if err != nil {
+		return fmt.Errorf("enrich release %s: %w", describe(rel), err)
+	}
+	return nil
+}
+
+// describe names a release in an error by whichever id it has.
+func describe(rel NewRelease) string {
+	if rel.ReleaseGroupMBID != "" {
+		return rel.ReleaseGroupMBID
+	}
+	return fmt.Sprintf("apple:%d", rel.AppleCollectionID)
 }
 
 // creditedArtists lists the artists whose followers should hear about a
@@ -203,6 +320,98 @@ func normalizeTitle(s string) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// MatchKey is the title part of "is this the release the other source
+// already reported" (SPEC D18).
+//
+// The two name the same record differently: Apple says "Money, Cash, Hoes
+// (feat. DMX) - Single", MusicBrainz says "Money, Cash, Hoes" and credits DMX
+// separately. So the key drops Apple's length suffix and any featured-artist
+// credit and normalizes what is left. The type is left out on purpose: the
+// sources disagree about it — "Oh Christmas Trees" is an EP to MusicBrainz and
+// a nine-track album to Apple.
+//
+// nil when nothing is left to match on.
+func MatchKey(title string) *string {
+	core := normalizeTitle(stripCredits(title))
+	if core == "" {
+		return nil
+	}
+	return &core
+}
+
+// stripCredits removes Apple's " - Single" / " - EP" suffix and bracketed
+// featured-artist credits.
+func stripCredits(title string) string {
+	t := strings.TrimSpace(title)
+	for _, suffix := range []string{" - Single", " - EP"} {
+		t = strings.TrimSuffix(t, suffix)
+	}
+	var b strings.Builder
+	for t != "" {
+		i := strings.IndexAny(t, "([")
+		if i < 0 {
+			b.WriteString(t)
+			break
+		}
+		closing := map[byte]byte{'(': ')', '[': ']'}[t[i]]
+		j := strings.IndexByte(t[i:], closing)
+		if j < 0 {
+			b.WriteString(t)
+			break
+		}
+		inner := strings.ToLower(strings.TrimSpace(t[i+1 : i+j]))
+		b.WriteString(t[:i])
+		if !isCredit(inner) {
+			b.WriteString(t[i : i+j+1])
+		}
+		t = t[i+j+1:]
+	}
+	return b.String()
+}
+
+func isCredit(s string) bool {
+	for _, p := range []string{"feat.", "feat ", "ft.", "ft ", "featuring ", "with "} {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// BackfillMatchKeys gives rows recorded before match keys existed a key of
+// their own, so that Apple finds the releases ListenBrainz already announced.
+// Run once at startup, before any worker records anything.
+func (r *Releases) BackfillMatchKeys(ctx context.Context) (int, error) {
+	rows, err := r.db.Query(ctx, `SELECT id, title FROM releases WHERE match_key IS NULL`)
+	if err != nil {
+		return 0, fmt.Errorf("read releases without a match key: %w", err)
+	}
+	keys := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var title string
+		if err := rows.Scan(&id, &title); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan release: %w", err)
+		}
+		if key := MatchKey(title); key != nil {
+			keys[id] = *key
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate releases: %w", err)
+	}
+
+	for id, key := range keys {
+		if _, err := r.db.Exec(ctx,
+			`UPDATE releases SET match_key = $2 WHERE id = $1 AND match_key IS NULL`, id, key); err != nil {
+			return 0, fmt.Errorf("set match key for release %d: %w", id, err)
+		}
+	}
+	return len(keys), nil
 }
 
 // PollState records when a source was last read, so a restart does not re-poll

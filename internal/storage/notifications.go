@@ -142,7 +142,7 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		  AND r.id = n.release_id
 		  AND a.mbid = COALESCE(n.artist_mbid, r.artist_mbid)
 		RETURNING n.id, n.user_id, u.telegram_chat_id, n.attempts, n.kind = 'catch_up',
-		          r.id, r.release_group_mbid, a.mbid, a.name, r.title, r.primary_type,
+		          r.id, coalesce(r.release_group_mbid::text, ''), coalesce(r.apple_url, ''), a.mbid, a.name, r.title, r.primary_type,
 		          r.release_date, coalesce(r.cover_url, ''),
 		          coalesce(a.links->>'spotify', ''),
 		          coalesce(a.links->>'youtube', ''),
@@ -157,8 +157,9 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 	var out []Pending
 	for rows.Next() {
 		var p Pending
+		var appleURL string
 		if err := rows.Scan(&p.ID, &p.UserID, &p.ChatID, &p.Attempts, &p.CatchUp,
-			&p.ReleaseID, &p.ReleaseGroupMBID, &p.ArtistMBID, &p.ArtistName, &p.Title, &p.PrimaryType,
+			&p.ReleaseID, &p.ReleaseGroupMBID, &appleURL, &p.ArtistMBID, &p.ArtistName, &p.Title, &p.PrimaryType,
 			&p.ReleaseDate, &p.CoverURL,
 			&p.Spotify, &p.YouTube, &p.AppleMusic, &p.Instagram); err != nil {
 			return nil, fmt.Errorf("scan claimed notification: %w", err)
@@ -171,6 +172,11 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		// dedup key is built on (D7), and it is the page that lists every
 		// edition, which is the useful one when a release is region-specific.
 		p.InfoURL = "https://musicbrainz.org/release-group/" + p.ReleaseGroupMBID
+		if p.ReleaseGroupMBID == "" {
+			// Only Apple knows this release (D18): its page there is the
+			// only page it has.
+			p.InfoURL = appleURL
+		}
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {

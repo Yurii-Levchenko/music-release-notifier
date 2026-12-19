@@ -50,9 +50,52 @@ var ErrThrottled = errors.New("itunes: throttled")
 // a single is one whose title ends in " - Single".
 type Album struct {
 	CollectionID int64
+	// ArtistID is the main artist. A lookup also returns records the artist
+	// only appears on, under somebody else's id.
+	ArtistID     int64
 	Title        string
 	ArtistCredit string
 	ReleaseDate  time.Time
+	// URL is the release's own page in Apple Music.
+	URL string
+	// ArtworkURL is the cover at 1200 px. Apple serves any size from the same
+	// path; 1200 is what Telegram shows anyway.
+	ArtworkURL string
+	TrackCount int
+	Explicit   bool
+	Genre      string
+}
+
+// PrimaryType maps Apple's naming onto the types the bot announces. Apple has
+// no type field: a single or an EP is marked in the title, and everything else
+// is an album.
+func (a Album) PrimaryType() string {
+	switch {
+	case strings.HasSuffix(a.Title, " - Single"):
+		return "Single"
+	case strings.HasSuffix(a.Title, " - EP"):
+		return "EP"
+	default:
+		return "Album"
+	}
+}
+
+// Notifiable leaves out what the ListenBrainz side leaves out by secondary
+// type (DJ mixes, compilations, interviews), as far as Apple's titles show it.
+func (a Album) Notifiable() bool {
+	t := strings.ToLower(a.Title)
+	for _, marker := range []string{"dj mix", "(mixed)", "interview", "greatest hits", "best of"} {
+		if strings.Contains(t, marker) {
+			return false
+		}
+	}
+	return true
+}
+
+// DisplayTitle is the title without Apple's " - Single" / " - EP" suffix: the
+// type is shown separately.
+func (a Album) DisplayTitle() string {
+	return strings.TrimSuffix(strings.TrimSuffix(a.Title, " - Single"), " - EP")
 }
 
 type Client struct {
@@ -73,9 +116,15 @@ type lookupResponse struct {
 	Results []struct {
 		WrapperType    string `json:"wrapperType"`
 		CollectionID   int64  `json:"collectionId"`
+		ArtistID       int64  `json:"artistId"`
 		CollectionName string `json:"collectionName"`
 		ArtistName     string `json:"artistName"`
 		ReleaseDate    string `json:"releaseDate"`
+		ViewURL        string `json:"collectionViewUrl"`
+		Artwork100     string `json:"artworkUrl100"`
+		TrackCount     int    `json:"trackCount"`
+		Explicitness   string `json:"collectionExplicitness"`
+		Genre          string `json:"primaryGenreName"`
 	} `json:"results"`
 }
 
@@ -135,9 +184,15 @@ func (c *Client) ArtistAlbums(ctx context.Context, artistID string) ([]Album, er
 		}
 		out = append(out, Album{
 			CollectionID: r.CollectionID,
+			ArtistID:     r.ArtistID,
 			Title:        r.CollectionName,
 			ArtistCredit: r.ArtistName,
 			ReleaseDate:  date,
+			URL:          cleanURL(r.ViewURL),
+			ArtworkURL:   artwork(r.Artwork100, 1200),
+			TrackCount:   r.TrackCount,
+			Explicit:     r.Explicitness == "explicit",
+			Genre:        r.Genre,
 		})
 	}
 	return out, nil
@@ -157,4 +212,25 @@ func ArtistID(link string) string {
 		return ""
 	}
 	return id
+}
+
+// cleanURL drops the affiliate tracking query (?uo=4) Apple appends.
+func cleanURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return ""
+	}
+	u.RawQuery = ""
+	return u.String()
+}
+
+// artwork turns Apple's 100 px thumbnail address into one for size px. The
+// size is the last path segment ("100x100bb.jpg"); any size Apple has, it
+// serves. Empty when the address is not the shape that rewrite relies on.
+func artwork(thumb string, size int) string {
+	i := strings.LastIndex(thumb, "/")
+	if i < 0 || !strings.HasPrefix(thumb, "https://") || !strings.HasPrefix(thumb[i+1:], "100x100") {
+		return ""
+	}
+	return fmt.Sprintf("%s/%dx%dbb.jpg", thumb[:i], size, size)
 }
