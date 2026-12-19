@@ -1,9 +1,11 @@
-// Package shadow compares two release sources without telling anybody.
+// Package shadow reads Apple's catalog and compares it with ListenBrainz.
 //
-// Apple's catalog may become the main source (SPEC.md D17). Until that is
-// decided, this worker reads it and ListenBrainz on one schedule and writes
-// down what each showed and when. It has no way to send a message: its store
-// can only write sightings, and the poller keeps working exactly as before.
+// It started as a measurement only (SPEC.md D17): both sources read on one
+// schedule, every release written down with the moment it first appeared.
+// Since D18 Apple is also a release source: with a Recorder attached, what
+// Apple lists for a followed artist is recorded as a release and announced,
+// deduplicated against ListenBrainz by the releases table itself. The
+// sightings keep being written, so the comparison goes on.
 package shadow
 
 import (
@@ -51,14 +53,23 @@ type Feed interface {
 	FreshReleases(ctx context.Context, days int) ([]listenbrainz.Release, error)
 }
 
-// Store deliberately cannot reach releases or notifications.
+// Store writes the measurement. Announcing goes through Recorder, so that the
+// comparison can run without it.
 type Store interface {
 	FollowedArtists(ctx context.Context) ([]storage.FollowedArtist, error)
 	RecordSighting(ctx context.Context, g storage.Sighting) error
 	RecordRun(ctx context.Context, r storage.SourceRun) error
 }
 
+// Recorder records Apple's releases into the releases table (D18).
+type Recorder interface {
+	Record(ctx context.Context, rel storage.NewRelease, notify bool) (storage.FanOut, error)
+	PollState(ctx context.Context, source string) (storage.PollState, bool, error)
+	RecordPoll(ctx context.Context, source string, pollErr error) error
+}
+
 type Worker struct {
+	recorder Recorder
 	apple    Apple
 	feed     Feed
 	store    Store
@@ -73,6 +84,12 @@ func New(apple Apple, feed Feed, store Store, log *slog.Logger) *Worker {
 		apple: apple, feed: feed, store: store, log: log,
 		interval: defaultInterval, pause: throttlePause, now: time.Now,
 	}
+}
+
+// WithRecorder makes Apple a release source and not only a measurement.
+func (w *Worker) WithRecorder(r Recorder) *Worker {
+	w.recorder = r
+	return w
 }
 
 // Run compares on a schedule until ctx is canceled. It returns nothing: an
@@ -171,7 +188,36 @@ func (w *Worker) readFeed(ctx context.Context, artists []storage.FollowedArtist)
 
 func (w *Worker) readApple(ctx context.Context, artists []storage.FollowedArtist) storage.SourceRun {
 	run := storage.SourceRun{Source: sourceApple, StartedAt: w.now()}
-	oldest := w.now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -windowDays)
+	today := w.now().UTC().Truncate(24 * time.Hour)
+	oldest := today.AddDate(0, 0, -windowDays)
+
+	// The first pass with a recorder records a baseline and tells nobody,
+	// for the poller's reason: a week of releases new to the table is not
+	// new to the person reading.
+	notify, recording := w.startRecording(ctx)
+	complete := true
+	defer func() {
+		if recording && ctx.Err() == nil {
+			var err error
+			if !complete {
+				err = errors.New("apple pass stopped early: " + run.LastError)
+			}
+			if rerr := w.recorder.RecordPoll(ctx, sourceApple, err); rerr != nil {
+				w.log.Warn("apple: could not record the poll", "err", rerr)
+			}
+		}
+	}()
+
+	// Releases are gathered over the whole pass and recorded at the end, so
+	// that a collaboration knows every followed artist it showed up for: Apple
+	// files "STRANGER THAN HEAVEN" under Snoop Dogg, ListenBrainz under Ado, and
+	// only with both credited can the two sightings meet.
+	var found gathered
+	defer func() {
+		if recording {
+			found.record(ctx, w, notify)
+		}
+	}()
 
 	for _, a := range artists {
 		id := itunes.ArtistID(a.AppleMusic)
@@ -180,9 +226,11 @@ func (w *Worker) readApple(ctx context.Context, artists []storage.FollowedArtist
 		}
 		albums, ok := w.lookup(ctx, &run, id)
 		if !ok {
+			complete = false
 			return run
 		}
-		for _, al := range albums {
+		for i := range albums {
+			al := &albums[i]
 			// Future dates are kept: whether Apple lists pre-orders, and how
 			// early, is one of the things being measured.
 			if al.ReleaseDate.Before(oldest) {
@@ -192,9 +240,104 @@ func (w *Worker) readApple(ctx context.Context, artists []storage.FollowedArtist
 				Source: sourceApple, ExternalID: strconv.FormatInt(al.CollectionID, 10), ArtistMBID: a.MBID,
 				Title: al.Title, ArtistCredit: al.ArtistCredit, ReleaseDate: al.ReleaseDate,
 			})
+			if announceable(al, today) {
+				found.add(al, a.MBID, strconv.FormatInt(al.ArtistID, 10) == id)
+			}
 		}
 	}
 	return run
+}
+
+// gathered is one pass's announceable Apple releases, in the order first seen.
+type gathered struct {
+	order []int64
+	byID  map[int64]*candidate
+}
+
+type candidate struct {
+	album *itunes.Album
+	// main is the followed artist Apple files it under; empty when it only
+	// features followed artists.
+	main     string
+	credited []string
+}
+
+func (g *gathered) add(al *itunes.Album, artistMBID string, isMain bool) {
+	if g.byID == nil {
+		g.byID = map[int64]*candidate{}
+	}
+	c, ok := g.byID[al.CollectionID]
+	if !ok {
+		c = &candidate{album: al}
+		g.byID[al.CollectionID] = c
+		g.order = append(g.order, al.CollectionID)
+	}
+	if isMain {
+		c.main = artistMBID
+	}
+	c.credited = append(c.credited, artistMBID)
+}
+
+// record announces what this pass found. A record that only features followed
+// artists is left to ListenBrainz, which credits everybody: filed here under a
+// guest, it would be announced under the wrong name.
+func (g *gathered) record(ctx context.Context, w *Worker, notify bool) {
+	for _, id := range g.order {
+		c := g.byID[id]
+		if c.main == "" || ctx.Err() != nil {
+			continue
+		}
+		w.recordRelease(ctx, c, notify)
+	}
+}
+
+// startRecording reports whether releases are recorded this pass, and whether
+// anybody is told about them.
+func (w *Worker) startRecording(ctx context.Context) (notify, recording bool) {
+	if w.recorder == nil {
+		return false, false
+	}
+	state, found, err := w.recorder.PollState(ctx, sourceApple)
+	if err != nil {
+		w.log.Warn("apple: could not read the poll state, recording nothing", "err", err)
+		return false, false
+	}
+	first := !found || state.LastOKAt.IsZero()
+	if first {
+		w.log.Info("apple: first pass, recording a baseline without notifying anyone")
+	}
+	return !first, true
+}
+
+// announceable is the Apple side of what the poller announces: released (not
+// a pre-order) and not a DJ mix or a compilation.
+func announceable(al *itunes.Album, today time.Time) bool {
+	if al.ReleaseDate.UTC().Truncate(24 * time.Hour).After(today) {
+		return false
+	}
+	return al.Notifiable()
+}
+
+func (w *Worker) recordRelease(ctx context.Context, c *candidate, notify bool) {
+	al := c.album
+	out, err := w.recorder.Record(ctx, storage.NewRelease{
+		AppleCollectionID: al.CollectionID,
+		AppleURL:          al.URL,
+		ArtistMBID:        c.main,
+		CreditedMBIDs:     c.credited,
+		Title:             al.DisplayTitle(),
+		PrimaryType:       al.PrimaryType(),
+		ReleaseDate:       al.ReleaseDate.UTC().Truncate(24 * time.Hour),
+		CoverURL:          al.ArtworkURL,
+	}, notify)
+	if err != nil {
+		w.log.Error("apple: could not record a release", "collection", al.CollectionID, "err", err)
+		return
+	}
+	if out.Created && notify {
+		w.log.Info("new release", "source", sourceApple, "artist", al.ArtistCredit,
+			"title", al.Title, "date", al.ReleaseDate.Format(time.DateOnly), "notified", out.Notified)
+	}
 }
 
 // lookup asks about one artist. ok is false when the pass should stop; an

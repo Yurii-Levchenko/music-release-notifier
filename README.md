@@ -330,8 +330,8 @@ fail, keeping `go test ./...` green with no Docker running.
 cmd/releaseradar/      entrypoint: config, migrations, HTTP, shutdown
 internal/config/       environment parsing and validation
 internal/storage/      pool, migration runner, schema, invariant tests
-internal/itunes/       Apple catalog client, on trial
-internal/shadow/       compares Apple with ListenBrainz; records, never sends
+internal/itunes/       Apple catalog client (second release source)
+internal/shadow/       reads Apple: records its releases, compares with ListenBrainz
 internal/notify/       the channel boundary — no Telegram types allowed here
 internal/notifier/     drains the outbox; decides what a failure costs
 internal/health/       worker liveness and the external dead-man's switch

@@ -86,3 +86,64 @@ func TestArtistID(t *testing.T) {
 		}
 	}
 }
+
+func TestArtistAlbumsReadsTheUsefulFields(t *testing.T) {
+	c, _ := testClient(t, http.StatusOK, `{"results":[
+		{"wrapperType":"artist","artistId":17976294},
+		{"wrapperType":"collection","collectionId":6842484592,"artistId":17976294,
+		 "collectionName":"Play with the Voice - Single","artistName":"Armin van Buuren",
+		 "releaseDate":"2026-12-18T08:00:00Z",
+		 "collectionViewUrl":"https://music.apple.com/us/album/play-with-the-voice-single/6842484592?uo=4",
+		 "artworkUrl100":"https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/a5/x.png/100x100bb.jpg",
+		 "trackCount":2,"collectionExplicitness":"explicit","primaryGenreName":"Trance"}]}`)
+	albums, err := c.ArtistAlbums(context.Background(), "17976294")
+	if err != nil || len(albums) != 1 {
+		t.Fatalf("albums %+v, err %v", albums, err)
+	}
+	a := albums[0]
+	if a.ArtistID != 17976294 || a.TrackCount != 2 || !a.Explicit || a.Genre != "Trance" {
+		t.Errorf("fields not read: %+v", a)
+	}
+	if a.URL != "https://music.apple.com/us/album/play-with-the-voice-single/6842484592" {
+		t.Errorf("URL %q should have lost its tracking query", a.URL)
+	}
+	if a.ArtworkURL != "https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/a5/x.png/1200x1200bb.jpg" {
+		t.Errorf("ArtworkURL %q", a.ArtworkURL)
+	}
+	if a.PrimaryType() != "Single" || a.DisplayTitle() != "Play with the Voice" {
+		t.Errorf("type %q, title %q", a.PrimaryType(), a.DisplayTitle())
+	}
+}
+
+func TestAlbumTypeAndFilter(t *testing.T) {
+	for title, want := range map[string]string{
+		"Easy - Single": "Single", "Nothing Burns Like Love - EP": "EP",
+		"the eternal sunshine tour live": "Album", "Single Ladies": "Album",
+	} {
+		if got := (Album{Title: title}).PrimaryType(); got != want {
+			t.Errorf("%q: type %q, want %q", title, got, want)
+		}
+	}
+	for title, want := range map[string]bool{
+		"Asot 1308 - A State of Trance Episode 1308 (DJ Mix)": false,
+		"Greatest Hits": false,
+		"Easy - Single": true,
+	} {
+		if got := (Album{Title: title}).Notifiable(); got != want {
+			t.Errorf("%q: notifiable %v, want %v", title, got, want)
+		}
+	}
+}
+
+func TestArtworkNeedsTheExpectedShape(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://a.mzstatic.com/x/100x100bb.jpg": "https://a.mzstatic.com/x/1200x1200bb.jpg",
+		"http://a.mzstatic.com/x/100x100bb.jpg":  "",
+		"https://a.mzstatic.com/x/cover.jpg":     "",
+		"":                                       "",
+	} {
+		if got := artwork(in, 1200); got != want {
+			t.Errorf("artwork(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

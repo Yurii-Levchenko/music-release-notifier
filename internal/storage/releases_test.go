@@ -32,6 +32,7 @@ func testReleases(t *testing.T) (context.Context, *storage.Releases, *storage.Su
 		}
 		_, _ = testDBPool.Exec(ctx,
 			`DELETE FROM releases WHERE release_group_mbid IN ($1, $2)`, relGroup, relGroup2)
+		_, _ = testDBPool.Exec(ctx, `DELETE FROM releases WHERE artist_mbid = $1`, relArtist)
 		_, _ = testDBPool.Exec(ctx, `DELETE FROM artists WHERE mbid = $1`, relArtist)
 	}
 	cleanup()

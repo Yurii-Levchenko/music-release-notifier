@@ -3,7 +3,7 @@
 Telegram-бот, що сповіщає про нові релізи артистів, на яких підписався користувач.
 Плюс Spicetify extension як другий вхід для підписки (v2).
 
-**Мова: Go. БД: PostgreSQL. Джерело релізів: ListenBrainz / MusicBrainz.**
+**Мова: Go. БД: PostgreSQL. Джерела релізів: ListenBrainz і Apple (iTunes Search API); артисти — MusicBrainz.**
 
 ---
 
@@ -37,13 +37,14 @@ breaking changes: листопад 2024, лютий 2026, липень 2026. М�
 
 ## Архітектура
 
-Один Go-бінарник, чотири воркери в горутинах. **Не мікросервіси** — розділення
+Один Go-бінарник, п'ять воркерів в горутинах. **Не мікросервіси** — розділення
 логічне, не мережеве.
 
 | Воркер | Відповідальність |
 |---|---|
 | `bot` | Telegram long polling, команди, пошук артистів, callback-и, `my_chat_member` |
 | `poller` | Кожні 3 години: ListenBrainz → матчинг проти `artists` → `releases` + `notifications` |
+| `shadow` | Кожні 3 години: Apple (iTunes) → `releases` як друге джерело, дублі з ListenBrainz зводить `match_key` під advisory lock (D18) |
 | `notifier` | Дренує outbox через `SKIP LOCKED`, тримає темп, ретраїть, класифікує помилки |
 | `api` | **v2.** REST для Spicetify extension |
 
