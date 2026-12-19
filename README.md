@@ -56,7 +56,7 @@ separation.
 | Worker | Does |
 |---|---|
 | `bot` | Telegram long polling, commands, artist search, callbacks |
-| `poller` | Daily: ListenBrainz → match against tracked artists → outbox |
+| `poller` | Every 3 hours: ListenBrainz → match against tracked artists → outbox |
 | `notifier` | Drains the outbox, paces sends, retries, classifies failures |
 | `api` | *(v2)* REST for the Spicetify extension |
 

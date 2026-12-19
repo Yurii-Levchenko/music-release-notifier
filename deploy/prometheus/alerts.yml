@@ -103,8 +103,8 @@ groups:
           summary: Over 10% of Telegram requests are rate limited
 
       - alert: PollerStalled
-        # 25 hours, not 24: a poller that ran 24h01m ago is on time, and an
-        # alert that fires on a punctual daily job gets muted within a week.
+        # 7 hours: the poller runs every 3, so this is two missed polls and an
+        # hour to spare. It was 25 hours while the poll was daily.
         #
         # The timestamp comes from the database rather than from process
         # memory, so a deploy does not reset it. The absent() clause covers the
@@ -116,13 +116,13 @@ groups:
         # poll that resumes within the week loses nothing — releases arrive
         # late, not never.
         expr: >-
-          (time() - releaseradar_poller_last_success_timestamp_seconds > 90000)
+          (time() - releaseradar_poller_last_success_timestamp_seconds > 25200)
           or (absent(releaseradar_poller_last_success_timestamp_seconds) and on() up{job="releaseradar"} == 1)
         for: 30m
         labels:
           severity: warning
         annotations:
-          summary: No successful poll in over 25 hours
+          summary: No successful poll in over 7 hours
           description: >-
             New releases are not being detected, so notifications are late. The
             7-day window means nothing is lost if polling resumes this week.
