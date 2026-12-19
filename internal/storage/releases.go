@@ -31,6 +31,11 @@ type NewRelease struct {
 	// AppleCollectionID and AppleURL are Apple's identity and page for it.
 	AppleCollectionID int64
 	AppleURL          string
+	// AppleCoverURL, Explicit and TrackCount come only from Apple. Explicit is
+	// nil when the source does not say (MusicBrainz never does).
+	AppleCoverURL string
+	Explicit      *bool
+	TrackCount    int
 	// ArtistMBID is the artist the release is filed under.
 	ArtistMBID string
 	// CreditedMBIDs is everybody credited on it, so that a collaboration
@@ -231,12 +236,15 @@ func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) 
 	err := tx.QueryRow(ctx, `
 		INSERT INTO releases
 			(release_group_mbid, apple_collection_id, apple_url, artist_mbid, title,
-			 primary_type, release_date, cover_url, dedup_key, match_key)
+			 primary_type, release_date, cover_url, dedup_key, match_key,
+			 apple_cover_url, explicit, track_count)
 		VALUES (NULLIF($1, '')::uuid, NULLIF($2::bigint, 0), NULLIF($3, ''), $4, $5,
-		        $6, $7, NULLIF($8, ''), $9, $10)
+		        $6, $7, NULLIF($8, ''), $9, $10,
+		        NULLIF($11, ''), $12, NULLIF($13::int, 0))
 		RETURNING id`,
 		rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.ArtistMBID, rel.Title,
 		rel.PrimaryType, rel.ReleaseDate, rel.CoverURL, DedupKey(rel), key,
+		rel.AppleCoverURL, rel.Explicit, rel.TrackCount,
 	).Scan(&out.ReleaseID)
 	if err != nil {
 		return FanOut{}, fmt.Errorf("insert release %s: %w", describe(rel), err)
@@ -252,9 +260,13 @@ func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelea
 			release_group_mbid  = COALESCE(release_group_mbid, NULLIF($2, '')::uuid),
 			apple_collection_id = COALESCE(apple_collection_id, NULLIF($3::bigint, 0)),
 			apple_url           = COALESCE(apple_url, NULLIF($4, '')),
-			cover_url           = COALESCE(cover_url, NULLIF($5, ''))
+			cover_url           = COALESCE(cover_url, NULLIF($5, '')),
+			apple_cover_url     = COALESCE(apple_cover_url, NULLIF($6, '')),
+			explicit            = COALESCE(explicit, $7),
+			track_count         = COALESCE(track_count, NULLIF($8::int, 0))
 		WHERE id = $1`,
-		id, rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.CoverURL)
+		id, rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.CoverURL,
+		rel.AppleCoverURL, rel.Explicit, rel.TrackCount)
 	if err != nil {
 		return fmt.Errorf("enrich release %s: %w", describe(rel), err)
 	}

@@ -27,6 +27,14 @@ type Release struct {
 	// channel needs a no-image path. Not a rare edge case.
 	CoverURL string
 	InfoURL  string
+	// AppleMusicURL is the release's own page in Apple Music (D19). Empty when
+	// Apple does not know the release; a channel then falls back to a search.
+	AppleMusicURL string
+	// Explicit is only ever true when Apple says so. False means "clean or
+	// unknown": MusicBrainz has no such flag.
+	Explicit bool
+	// TrackCount is 0 when unknown.
+	TrackCount int
 
 	// Links are the artist's own destinations. Empty is normal: they are
 	// looked up once per artist, and an artist subscribed to before that

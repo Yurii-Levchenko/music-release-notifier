@@ -328,7 +328,9 @@ func (w *Worker) recordRelease(ctx context.Context, c *candidate, notify bool) {
 		Title:             al.DisplayTitle(),
 		PrimaryType:       al.PrimaryType(),
 		ReleaseDate:       al.ReleaseDate.UTC().Truncate(24 * time.Hour),
-		CoverURL:          al.ArtworkURL,
+		AppleCoverURL:     al.ArtworkURL,
+		Explicit:          &al.Explicit,
+		TrackCount:        al.TrackCount,
 	}, notify)
 	if err != nil {
 		w.log.Error("apple: could not record a release", "collection", al.CollectionID, "err", err)

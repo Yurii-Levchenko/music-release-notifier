@@ -205,7 +205,7 @@ func TestAppleRecordsOnlyAnnounceableReleases(t *testing.T) {
 	}
 	got := rec.recorded[0]
 	if got.AppleCollectionID != 1 || got.Title != "Easy" || got.PrimaryType != "Single" ||
-		got.ArtistMBID != "mbid-1" || got.CoverURL == "" || got.AppleURL == "" || !rec.notify[0] {
+		got.ArtistMBID != "mbid-1" || got.AppleCoverURL == "" || got.CoverURL != "" || got.AppleURL == "" || !rec.notify[0] {
 		t.Fatalf("recorded %+v notify=%v", got, rec.notify[0])
 	}
 	if len(store.sightings) != 4 {

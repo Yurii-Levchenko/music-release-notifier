@@ -308,3 +308,29 @@ func TestBothSourcesAtOnceAnnounceOnce(t *testing.T) {
 		t.Fatalf("%d notifications for 20 releases each seen by both sources at once, want 20", n)
 	}
 }
+
+// Apple's details reach the message whichever source came first, and its cover
+// wins over Cover Art Archive's.
+func TestAppleDetailsReachTheMessage(t *testing.T) {
+	ctx, releases := subscribedReleases(t)
+	explicit := true
+	apple := fromApple
+	apple.CoverURL, apple.AppleCoverURL, apple.Explicit, apple.TrackCount =
+		"", "https://is1-ssl.mzstatic.com/image/thumb/a/1200x1200bb.jpg", &explicit, 2
+	for _, rel := range []storage.NewRelease{fromListenBrainz, apple} {
+		if _, err := releases.Record(ctx, rel, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cover, page string
+	var isExplicit bool
+	var tracks int
+	if err := testDBPool.QueryRow(ctx, `
+		SELECT coalesce(apple_cover_url, cover_url), apple_url, explicit, track_count
+		FROM releases WHERE artist_mbid = $1`, relArtist).Scan(&cover, &page, &isExplicit, &tracks); err != nil {
+		t.Fatal(err)
+	}
+	if cover != apple.AppleCoverURL || page != apple.AppleURL || !isExplicit || tracks != 2 {
+		t.Fatalf("cover %q page %q explicit %v tracks %d", cover, page, isExplicit, tracks)
+	}
+}

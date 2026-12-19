@@ -68,6 +68,11 @@ type Pending struct {
 	ReleaseDate time.Time
 	CoverURL    string
 	InfoURL     string
+	// AppleMusicURL is the release's own page in Apple Music; empty when
+	// Apple does not know it.
+	AppleMusicURL string
+	Explicit      bool
+	TrackCount    int
 
 	// Streaming links, joined from the artist. Empty when the artist was
 	// subscribed to before link lookups existed.
@@ -143,7 +148,11 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		  AND a.mbid = COALESCE(n.artist_mbid, r.artist_mbid)
 		RETURNING n.id, n.user_id, u.telegram_chat_id, n.attempts, n.kind = 'catch_up',
 		          r.id, coalesce(r.release_group_mbid::text, ''), coalesce(r.apple_url, ''), a.mbid, a.name, r.title, r.primary_type,
-		          r.release_date, coalesce(r.cover_url, ''),
+		          r.release_date,
+		          -- Apple's artwork first: 1200 px from a CDN, where Cover Art
+		          -- Archive redirects to archive.org, which is slow (C57, D19).
+		          coalesce(r.apple_cover_url, r.cover_url, ''),
+		          coalesce(r.explicit, false), coalesce(r.track_count, 0),
 		          coalesce(a.links->>'spotify', ''),
 		          coalesce(a.links->>'youtube', ''),
 		          coalesce(a.links->>'apple_music', ''),
@@ -160,7 +169,7 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 		var appleURL string
 		if err := rows.Scan(&p.ID, &p.UserID, &p.ChatID, &p.Attempts, &p.CatchUp,
 			&p.ReleaseID, &p.ReleaseGroupMBID, &appleURL, &p.ArtistMBID, &p.ArtistName, &p.Title, &p.PrimaryType,
-			&p.ReleaseDate, &p.CoverURL,
+			&p.ReleaseDate, &p.CoverURL, &p.Explicit, &p.TrackCount,
 			&p.Spotify, &p.YouTube, &p.AppleMusic, &p.Instagram); err != nil {
 			return nil, fmt.Errorf("scan claimed notification: %w", err)
 		}
@@ -177,6 +186,7 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 			// only page it has.
 			p.InfoURL = appleURL
 		}
+		p.AppleMusicURL = appleURL
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {

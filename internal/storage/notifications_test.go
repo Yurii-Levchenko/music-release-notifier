@@ -893,7 +893,8 @@ func TestClaimLinksAnAppleOnlyReleaseToApple(t *testing.T) {
 		"aaaa1111-0000-4000-8000-000000000131", "bbbb1111-0000-4000-8000-000000000131")
 	const page = "https://music.apple.com/us/album/easy-single/131"
 	if _, err := tx.Exec(ctx, `
-		UPDATE releases r SET release_group_mbid = NULL, apple_collection_id = 131, apple_url = $2
+		UPDATE releases r SET release_group_mbid = NULL, apple_collection_id = 131, apple_url = $2,
+		       apple_cover_url = 'https://a.mzstatic.com/x/1200x1200bb.jpg', explicit = true, track_count = 9
 		FROM notifications n WHERE n.id = $1 AND r.id = n.release_id`, f.notifID, page); err != nil {
 		t.Fatalf("make the release Apple-only: %v", err)
 	}
@@ -905,6 +906,11 @@ func TestClaimLinksAnAppleOnlyReleaseToApple(t *testing.T) {
 	got := find(batch, f.notifID)
 	if got == nil {
 		t.Fatal("the Apple-only release was not claimed")
+	}
+	if got.CoverURL != "https://a.mzstatic.com/x/1200x1200bb.jpg" || !got.Explicit ||
+		got.TrackCount != 9 || got.AppleMusicURL != page {
+		t.Errorf("Apple details not claimed: cover %q explicit %v tracks %d page %q",
+			got.CoverURL, got.Explicit, got.TrackCount, got.AppleMusicURL)
 	}
 	if got.InfoURL != page || got.ReleaseGroupMBID != "" {
 		t.Fatalf("InfoURL %q, group %q — want the Apple page and no group", got.InfoURL, got.ReleaseGroupMBID)
