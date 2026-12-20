@@ -119,12 +119,13 @@ func TestAppleOnlyReleaseIsAnnounced(t *testing.T) {
 	}
 }
 
-// Two different releases that reduce to one key — two release groups titled
-// alike — must both be announced. Twice is better than never.
+// Two different releases that reduce to one key — a title-track single and
+// its album, two release groups titled alike — must both be announced.
+// Twice is better than never.
 func TestDifferentReleasesWithOneMatchKeyAreBothAnnounced(t *testing.T) {
 	ctx, releases := subscribedReleases(t)
 	other := fromListenBrainz
-	other.ReleaseGroupMBID = relGroup2
+	other.ReleaseGroupMBID, other.PrimaryType = relGroup2, "Album"
 	for _, rel := range []storage.NewRelease{fromListenBrainz, other} {
 		out, err := releases.Record(ctx, rel, true)
 		if err != nil || !out.Created || out.Notified != 1 {
@@ -441,5 +442,29 @@ func TestAppleDetailsMarkTheDeliveredMessageForAnUpdate(t *testing.T) {
 	}
 	if ref != "photo:7" || !preview {
 		t.Fatalf("ref %q preview %v", ref, preview)
+	}
+}
+
+// C61: one single entered in MusicBrainz twice — Lil Baby's "Don’t Forget
+// Where You Came From", with ’ in one release group and ' in the other — is
+// one release, announced once, and stays one when either group is seen again.
+func TestOneSingleEnteredTwiceIsAnnouncedOnce(t *testing.T) {
+	ctx, releases := subscribedReleases(t)
+	first := fromListenBrainz
+	first.Title = "Don’t Forget Where You Came From"
+	second := first
+	second.ReleaseGroupMBID, second.Title = relGroup2, "Don't Forget Where You Came From"
+
+	for i, rel := range []storage.NewRelease{first, second, first, second} {
+		out, err := releases.Record(ctx, rel, true)
+		if err != nil || out.Created != (i == 0) {
+			t.Fatalf("sighting %d: %+v, %v", i, out, err)
+		}
+	}
+	if n := countNotifications(ctx, t, relChatA); n != 1 {
+		t.Fatalf("%d notifications, want 1", n)
+	}
+	if row := onlyRelease(ctx, t); row.group != first.ReleaseGroupMBID {
+		t.Fatalf("row %+v: the first group seen should stay", row)
 	}
 }
