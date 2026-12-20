@@ -212,16 +212,24 @@ func (r *Releases) findSame(ctx context.Context, tx pgx.Tx, rel NewRelease, key 
 		return 0, nil
 	}
 
+	// Two MusicBrainz release groups are two releases when their types
+	// differ: a title-track single and its album, a week apart, are both news.
+	// Of the same type, the same artist, the same title and the same week,
+	// they are one release entered twice: Lil Baby's "Don't Forget Where You
+	// Came From" exists as two singles, one with ’ and one with ', and was
+	// announced twice (C61). Across sources the type is not compared, since
+	// the sources do not agree on it (C58).
 	fromListenBrainz := rel.ReleaseGroupMBID != ""
 	err = tx.QueryRow(ctx, `
 		SELECT id FROM releases
 		WHERE match_key = $1
 		  AND artist_mbid = ANY($2::uuid[])
 		  AND release_date BETWEEN $3::date - $4::int AND $3::date + $4::int
-		  AND (NOT $5 OR release_group_mbid IS NULL)
+		  AND (NOT $5 OR release_group_mbid IS NULL OR primary_type = $6)
 		ORDER BY abs(release_date - $3::date), id
 		LIMIT 1`,
-		*key, creditedArtists(rel), rel.ReleaseDate, sameReleaseWindow, fromListenBrainz).Scan(&id)
+		*key, creditedArtists(rel), rel.ReleaseDate, sameReleaseWindow, fromListenBrainz,
+		rel.PrimaryType).Scan(&id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return 0, nil
