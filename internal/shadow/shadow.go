@@ -24,9 +24,12 @@ const (
 	sourceApple        = "apple"
 	sourceListenBrainz = "listenbrainz"
 
-	// Three hours is the resolution of "who showed it first". Both sources are
-	// read at the same moments, so neither wins by being asked more often.
-	defaultInterval = 3 * time.Hour
+	// Thirty minutes, so that a release reaches the message within half an
+	// hour of appearing in Apple Music (C62). A pass is ~44 requests and ~2.5
+	// minutes at the client's ~17 a minute; 48 passes a day stay far inside
+	// the free tier's egress. Both sources are read at the same moments, so
+	// neither wins "who showed it first" by being asked more often.
+	defaultInterval = 30 * time.Minute
 
 	// startDelay lets the bot and the poller finish starting first.
 	startDelay = 30 * time.Second
@@ -113,7 +116,7 @@ func (w *Worker) Run(ctx context.Context) {
 
 // once runs one comparison. The recover is for the same reason Run has no
 // error: an unexpected answer from an API on trial would otherwise crash the
-// process, and again three hours after every restart.
+// process, and again half an hour after every restart.
 func (w *Worker) once(ctx context.Context) {
 	defer func() {
 		if r := recover(); r != nil {

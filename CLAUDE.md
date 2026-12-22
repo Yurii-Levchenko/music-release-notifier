@@ -44,7 +44,7 @@ breaking changes: листопад 2024, лютий 2026, липень 2026. М�
 |---|---|
 | `bot` | Telegram long polling, команди, пошук артистів, callback-и, `my_chat_member` |
 | `poller` | Кожні 3 години: ListenBrainz → матчинг проти `artists` → `releases` + `notifications` |
-| `shadow` | Кожні 3 години: Apple (iTunes) → `releases` як друге джерело, дублі з ListenBrainz зводить `match_key` під advisory lock (D18) |
+| `shadow` | Кожні 30 хв: Apple (iTunes) → `releases` як друге джерело, дублі з ListenBrainz зводить `match_key` під advisory lock (D18) |
 | `notifier` | Дренує outbox через `SKIP LOCKED`, тримає темп, ретраїть, класифікує помилки |
 | `api` | **v2.** REST для Spicetify extension |
 
@@ -99,7 +99,7 @@ ON CONFLICT (user_id, release_id) DO NOTHING;
 | Telegram, глобально | ~30 msg/s → **беремо 25** | глобальний token bucket |
 | Telegram 429 | `parameters.retry_after`, секунди | спати рівно стільки |
 | MusicBrainz | **1 req/s на IP** + осмислений `User-Agent` | глобальний limiter |
-| ListenBrainz | 8 запитів на добу (кожні 3 год) | плюс ще 8, поки працює `shadow` (D17) |
+| ListenBrainz | 8 запитів на добу (кожні 3 год) | плюс ще 48, поки працює `shadow` (кожні 30 хв, D17) |
 | iTunes Search | ~20 запитів/хв → **беремо ~17** | limiter у клієнті; 403/429 — зупинитись |
 
 Обробка помилок Telegram: `403 bot was blocked` / `user is deactivated` /
