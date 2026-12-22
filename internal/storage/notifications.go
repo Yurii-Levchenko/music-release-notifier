@@ -84,6 +84,9 @@ type Pending struct {
 	MessageRef  string
 	PreviewSent bool
 
+	// NotOnApple is set when the wait for Apple Music ran out (D22).
+	NotOnApple bool
+
 	// Streaming links, joined from the artist. Empty when the artist was
 	// subscribed to before link lookups existed.
 	Spotify    string
@@ -142,6 +145,7 @@ func (n *Notifications) Claim(ctx context.Context, limit int) ([]Pending, error)
 			JOIN users u ON u.id = n.user_id
 			WHERE n.state = 'pending'
 			  AND n.next_attempt_at <= now()
+			  AND (n.held_until IS NULL OR n.held_until <= now())
 			  AND n.attempts < $3
 			  AND u.blocked_at IS NULL
 			ORDER BY n.next_attempt_at
@@ -289,13 +293,17 @@ func (n *Notifications) DropRecipient(ctx context.Context, userID int64, reason 
 // at zero and QueueBacklogAgeing stayed quiet for exactly the outage it exists
 // for (review 16.09, Resilience #7). Blocked users are left out because their
 // rows can never be delivered — counting them kept the alert firing forever.
+//
+// Rows held for Apple (D22) are not waiting for delivery either, and one let go
+// counts from that moment: a day's hold must not look like a stuck queue.
 func (n *Notifications) QueueDepth(ctx context.Context) (pending int, oldest time.Duration, err error) {
 	var oldestAt *time.Time
 	if err := n.db.QueryRow(ctx, `
-		SELECT count(*), min(n.created_at)
+		SELECT count(*), min(greatest(n.created_at, n.held_until))
 		FROM notifications n
 		JOIN users u ON u.id = n.user_id
 		WHERE n.state = 'pending'
+		  AND (n.held_until IS NULL OR n.held_until <= now())
 		  AND u.blocked_at IS NULL`).Scan(&pending, &oldestAt); err != nil {
 		return 0, 0, fmt.Errorf("read queue depth: %w", err)
 	}
@@ -365,6 +373,8 @@ const claimedColumns = `
 		coalesce(r.from_album, ''), r.from_album_date,
 		coalesce(r.preview_url, ''), coalesce(r.preview_title, ''),
 		coalesce(n.message_ref, ''), n.preview_sent,
+		-- Held to the end and Apple still has nothing (D22).
+		n.held_until IS NOT NULL AND r.apple_collection_id IS NULL,
 		coalesce(a.links->>'spotify', ''),
 		coalesce(a.links->>'youtube', ''),
 		coalesce(a.links->>'apple_music', ''),
@@ -382,7 +392,7 @@ func scanPending(rows pgx.Rows) ([]Pending, error) {
 			&p.ReleaseID, &p.ReleaseGroupMBID, &appleURL, &p.ArtistMBID, &p.ArtistName, &p.Title, &p.PrimaryType,
 			&p.ReleaseDate, &p.CoverURL, &p.Explicit, &p.TrackCount,
 			&p.FromAlbum, &fromAlbumDate,
-			&p.PreviewURL, &p.PreviewTitle, &p.MessageRef, &p.PreviewSent,
+			&p.PreviewURL, &p.PreviewTitle, &p.MessageRef, &p.PreviewSent, &p.NotOnApple,
 			&p.Spotify, &p.YouTube, &p.AppleMusic, &p.Instagram); err != nil {
 			return nil, fmt.Errorf("scan claimed notification: %w", err)
 		}

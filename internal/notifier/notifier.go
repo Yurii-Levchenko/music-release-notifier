@@ -477,6 +477,8 @@ func release(p *storage.Pending) notify.Release {
 		FromAlbumDate: p.FromAlbumDate,
 		PreviewURL:    p.PreviewURL,
 		PreviewTitle:  p.PreviewTitle,
+
+		NotOnAppleMusic: p.NotOnApple,
 		Links: notify.ArtistLinks{
 			Spotify:    p.Spotify,
 			YouTube:    p.YouTube,

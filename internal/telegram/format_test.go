@@ -508,3 +508,18 @@ func TestATrackAheadOfItsAlbumSaysWhichAlbum(t *testing.T) {
 		t.Errorf("an album already out should not be called due:\n%s", out)
 	}
 }
+
+// D22: a release Apple Music has not got says so, and does not offer a search
+// there. Once Apple has it, neither applies.
+func TestFormatReleaseNotOnAppleMusic(t *testing.T) {
+	rel := notify.Release{ArtistName: "Drake", Title: "FOMO", PrimaryType: "Album", NotOnAppleMusic: true}
+	out := formatRelease(rel, testClock)
+	if !strings.Contains(out, "В Apple Music поки немає") || strings.Contains(out, "music.apple.com") ||
+		!strings.Contains(out, "open.spotify.com") {
+		t.Fatalf("message %q", out)
+	}
+	rel.AppleMusicURL = "https://music.apple.com/us/album/x/1"
+	if out := formatRelease(rel, testClock); strings.Contains(out, "поки немає") || !strings.Contains(out, rel.AppleMusicURL) {
+		t.Fatalf("message %q", out)
+	}
+}

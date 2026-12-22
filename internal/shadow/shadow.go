@@ -50,6 +50,7 @@ const (
 type Apple interface {
 	ArtistAlbums(ctx context.Context, artistID string) ([]itunes.Album, error)
 	ArtistSongs(ctx context.Context, artistID string) ([]itunes.Song, error)
+	OriginalSongTitles(ctx context.Context, artistID string) (map[int64]string, error)
 }
 
 // Feed is the slice of ListenBrainz this needs.
@@ -68,6 +69,7 @@ type Store interface {
 // Recorder records Apple's releases into the releases table (D18).
 type Recorder interface {
 	Record(ctx context.Context, rel storage.NewRelease, notify bool) (storage.FanOut, error)
+	Enrich(ctx context.Context, rel storage.NewRelease) error
 	PollState(ctx context.Context, source string) (storage.PollState, bool, error)
 	RecordPoll(ctx context.Context, source string, pollErr error) error
 }
@@ -305,6 +307,7 @@ func (w *Worker) readSongs(
 		return false
 	}
 	found.previews(songs, fresh)
+	var tracks []*itunes.Song
 	for i := range songs {
 		s := &songs[i]
 		album, isPreRelease := preorders[s.CollectionID]
@@ -320,7 +323,16 @@ func (w *Worker) readSongs(
 			ReleaseType: "pre-release track",
 		})
 		found.addTrack(s, album, artistMBID)
+		tracks = append(tracks, s)
 	}
+	if len(fresh) == 0 && len(tracks) == 0 {
+		return true
+	}
+	titles, ok := w.originalTitles(ctx, run, id)
+	if !ok {
+		return false
+	}
+	found.originalTitles(titles, songs, fresh, tracks)
 	return true
 }
 
@@ -343,6 +355,8 @@ type candidate struct {
 	// preview is the track whose 30-second clip goes with it (D21); nil when
 	// Apple has none or it was not asked for.
 	preview *itunes.Song
+	// altTitle is the original of a title the US store translates (C63).
+	altTitle string
 }
 
 func (g *gathered) add(al *itunes.Album, artistMBID string, isMain bool) {
@@ -377,6 +391,29 @@ func (g *gathered) previews(songs []itunes.Song, fresh map[int64]bool) {
 	}
 }
 
+// originalTitles gives new records their original title where the US store
+// shows a translation (C63). Only tracks keep it, albums are translated in the
+// Japanese store too, so a record gets the title of its title track, and an
+// album without one keeps only the translation.
+func (g *gathered) originalTitles(
+	titles map[int64]string, songs []itunes.Song, fresh map[int64]bool, tracks []*itunes.Song,
+) {
+	for i := range songs {
+		s := &songs[i]
+		c, ok := g.byID[s.CollectionID]
+		if !ok || !fresh[s.CollectionID] || c.altTitle != "" {
+			continue
+		}
+		record, track := storage.MatchKey(c.album.Title), storage.MatchKey(s.Title)
+		if record != nil && track != nil && *record == *track {
+			c.altTitle = titles[s.TrackID]
+		}
+	}
+	for _, s := range tracks {
+		g.byID[s.TrackID].altTitle = titles[s.TrackID]
+	}
+}
+
 // before reports whether a comes earlier on its record than b.
 func before(a, b *itunes.Song) bool {
 	if a.DiscNumber != b.DiscNumber {
@@ -405,11 +442,19 @@ func (g *gathered) addTrack(s *itunes.Song, album *itunes.Album, artistMBID stri
 
 // record announces what this pass found. A record that only features followed
 // artists is left to ListenBrainz, which credits everybody: filed here under a
-// guest, it would be announced under the wrong name.
+// guest, it would be announced under the wrong name. If ListenBrainz has
+// already found it, though, Apple's details go to that row, and a notification
+// waiting for Apple goes out (D22).
 func (g *gathered) record(ctx context.Context, w *Worker, notify bool) {
 	for _, id := range g.order {
 		c := g.byID[id]
-		if c.main == "" || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if c.main == "" {
+			if err := w.recorder.Enrich(ctx, newRelease(c, c.credited[0])); err != nil {
+				w.log.Error("apple: could not add to a release", "collection", id, "err", err)
+			}
 			continue
 		}
 		w.recordRelease(ctx, c, notify)
@@ -445,12 +490,26 @@ func announceable(al *itunes.Album, today time.Time) bool {
 
 func (w *Worker) recordRelease(ctx context.Context, c *candidate, notify bool) {
 	al := c.album
-	out, err := w.recorder.Record(ctx, storage.NewRelease{
+	out, err := w.recorder.Record(ctx, newRelease(c, c.main), notify)
+	if err != nil {
+		w.log.Error("apple: could not record a release", "collection", al.CollectionID, "err", err)
+		return
+	}
+	if out.Created && notify {
+		w.log.Info("new release", "source", sourceApple, "artist", al.ArtistCredit,
+			"title", al.Title, "date", al.ReleaseDate.Format(time.DateOnly), "notified", out.Notified)
+	}
+}
+
+func newRelease(c *candidate, artistMBID string) storage.NewRelease {
+	al := c.album
+	return storage.NewRelease{
 		AppleCollectionID: al.CollectionID,
 		AppleURL:          al.URL,
-		ArtistMBID:        c.main,
+		ArtistMBID:        artistMBID,
 		CreditedMBIDs:     c.credited,
 		Title:             al.DisplayTitle(),
+		AltTitle:          c.altTitle,
 		PrimaryType:       al.PrimaryType(),
 		ReleaseDate:       al.ReleaseDate.UTC().Truncate(24 * time.Hour),
 		AppleCoverURL:     al.ArtworkURL,
@@ -460,14 +519,6 @@ func (w *Worker) recordRelease(ctx context.Context, c *candidate, notify bool) {
 		FromAlbumDate:     fromAlbumDate(c.fromAlbum),
 		PreviewURL:        previewURL(c.preview),
 		PreviewTitle:      previewTitle(c.preview),
-	}, notify)
-	if err != nil {
-		w.log.Error("apple: could not record a release", "collection", al.CollectionID, "err", err)
-		return
-	}
-	if out.Created && notify {
-		w.log.Info("new release", "source", sourceApple, "artist", al.ArtistCredit,
-			"title", al.Title, "date", al.ReleaseDate.Format(time.DateOnly), "notified", out.Notified)
 	}
 }
 
@@ -482,10 +533,18 @@ func (w *Worker) songs(ctx context.Context, run *storage.SourceRun, id string) (
 	return retrying(ctx, w, run, id, w.apple.ArtistSongs)
 }
 
+// originalTitles asks what the same tracks are called in Japan, the same way.
+func (w *Worker) originalTitles(
+	ctx context.Context, run *storage.SourceRun, id string,
+) (map[int64]string, bool) {
+	return retrying(ctx, w, run, id, w.apple.OriginalSongTitles)
+}
+
 func retrying[T any](
 	ctx context.Context, w *Worker, run *storage.SourceRun, id string,
-	ask func(context.Context, string) ([]T, error),
-) ([]T, bool) {
+	ask func(context.Context, string) (T, error),
+) (T, bool) {
+	var none T
 	for refusals := 0; ; {
 		run.Requests++
 		got, err := ask(ctx, id)
@@ -493,23 +552,23 @@ func retrying[T any](
 			return got, true
 		}
 		if ctx.Err() != nil {
-			return nil, false
+			return none, false
 		}
 		run.LastError = err.Error()
 		if !errors.Is(err, itunes.ErrThrottled) {
 			run.Failed++
 			w.log.Warn("shadow: apple lookup failed", "artist_id", id, "err", err)
-			return nil, true
+			return none, true
 		}
 
 		run.Throttled++
 		refusals++
 		if refusals >= maxThrottled {
-			return nil, false
+			return none, false
 		}
 		select {
 		case <-ctx.Done():
-			return nil, false
+			return none, false
 		case <-time.After(w.pause):
 		}
 	}

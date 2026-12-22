@@ -139,7 +139,7 @@ type lookupResponse struct {
 // they only appear on. It waits its turn under the rate limit and does not
 // retry: the caller knows whether a second attempt is worth anything.
 func (c *Client) ArtistAlbums(ctx context.Context, artistID string) ([]Album, error) {
-	parsed, err := c.lookup(ctx, artistID, "album")
+	parsed, err := c.lookup(ctx, artistID, "album", "")
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +193,27 @@ type Song struct {
 // answer "which tracks of a pre-order are already out": Apple lists a
 // pre-order album with no tracks at all, but the artist's songs include them.
 func (c *Client) ArtistSongs(ctx context.Context, artistID string) ([]Song, error) {
-	parsed, err := c.lookup(ctx, artistID, "song")
+	return c.artistSongs(ctx, artistID, "")
+}
+
+// OriginalSongTitles returns the titles of the same tracks in the Japanese
+// store, by track id. The US store translates or romanizes Japanese titles
+// ("Patient A"); the Japanese one keeps the original (患者A), which is what
+// MusicBrainz has (C63). Track ids are the same in every store.
+func (c *Client) OriginalSongTitles(ctx context.Context, artistID string) (map[int64]string, error) {
+	songs, err := c.artistSongs(ctx, artistID, "JP")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]string, len(songs))
+	for i := range songs {
+		out[songs[i].TrackID] = songs[i].Title
+	}
+	return out, nil
+}
+
+func (c *Client) artistSongs(ctx context.Context, artistID, country string) ([]Song, error) {
+	parsed, err := c.lookup(ctx, artistID, "song", country)
 	if err != nil {
 		return nil, err
 	}
@@ -226,8 +246,9 @@ func (c *Client) ArtistSongs(ctx context.Context, artistID string) ([]Song, erro
 	return out, nil
 }
 
-// lookup is one rate-limited request for an artist's catalog of one kind.
-func (c *Client) lookup(ctx context.Context, artistID, entity string) (*lookupResponse, error) {
+// lookup is one rate-limited request for an artist's catalog of one kind. An
+// empty country is Apple's default, the US store.
+func (c *Client) lookup(ctx context.Context, artistID, entity, country string) (*lookupResponse, error) {
 	if err := c.limiter.Wait(ctx); err != nil {
 		return nil, fmt.Errorf("itunes: wait for rate limit: %w", err)
 	}
@@ -237,6 +258,9 @@ func (c *Client) lookup(ctx context.Context, artistID, entity string) (*lookupRe
 	q.Set("entity", entity)
 	q.Set("limit", strconv.Itoa(lookupLimit))
 	q.Set("sort", "recent")
+	if country != "" {
+		q.Set("country", country)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/lookup?"+q.Encode(), http.NoBody)
 	if err != nil {

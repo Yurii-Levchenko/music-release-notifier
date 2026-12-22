@@ -20,6 +20,11 @@ type fakeApple struct {
 	reply     func(call int, id string) ([]itunes.Album, error)
 	songs     []itunes.Song
 	songCalls []string
+	originals map[int64]string
+}
+
+func (f *fakeApple) OriginalSongTitles(context.Context, string) (map[int64]string, error) {
+	return f.originals, nil
 }
 
 func (f *fakeApple) ArtistSongs(_ context.Context, id string) ([]itunes.Song, error) {
@@ -166,6 +171,7 @@ func TestAPanicDoesNotEscape(_ *testing.T) {
 type fakeRecorder struct {
 	everOK   bool
 	recorded []storage.NewRelease
+	enriched []storage.NewRelease
 	notify   []bool
 	polls    []error
 }
@@ -174,6 +180,11 @@ func (f *fakeRecorder) Record(_ context.Context, rel storage.NewRelease, notify 
 	f.recorded = append(f.recorded, rel)
 	f.notify = append(f.notify, notify)
 	return storage.FanOut{Created: true}, nil
+}
+
+func (f *fakeRecorder) Enrich(_ context.Context, rel storage.NewRelease) error {
+	f.enriched = append(f.enriched, rel)
+	return nil
 }
 
 func (f *fakeRecorder) PollState(context.Context, string) (storage.PollState, bool, error) {
@@ -214,6 +225,11 @@ func TestAppleRecordsOnlyAnnounceableReleases(t *testing.T) {
 	if got.AppleCollectionID != 1 || got.Title != "Easy" || got.PrimaryType != "Single" ||
 		got.ArtistMBID != "mbid-1" || got.AppleCoverURL == "" || got.CoverURL != "" || got.AppleURL == "" || !rec.notify[0] {
 		t.Fatalf("recorded %+v notify=%v", got, rec.notify[0])
+	}
+	// The guest spot is not announced, but may complete a row ListenBrainz
+	// made (D22), under the followed artist.
+	if len(rec.enriched) != 1 || rec.enriched[0].AppleCollectionID != 2 || rec.enriched[0].ArtistMBID != "mbid-1" {
+		t.Fatalf("enriched %+v, want the guest spot", rec.enriched)
 	}
 	if len(store.sightings) != 4 {
 		t.Fatalf("%d sightings, want 4 (all but the one outside the window)", len(store.sightings))
@@ -328,5 +344,33 @@ func TestTracksOfAnAlbumAlreadyOutAreNotSingles(t *testing.T) {
 	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
 	if len(rec.recorded) != 1 || rec.recorded[0].AppleCollectionID != 60 {
 		t.Fatalf("recorded %+v, want only the album", rec.recorded)
+	}
+}
+
+// C63: the US store translates Japanese titles. A record gets the original of
+// its title track, a pre-release track its own; other tracks lend nothing.
+func TestTranslatedTitlesKeepTheirOriginal(t *testing.T) {
+	store, rec := newStore(1), &fakeRecorder{everOK: true}
+	apple := &fakeApple{
+		reply: func(int, string) ([]itunes.Album, error) {
+			return []itunes.Album{
+				{CollectionID: 90, ArtistID: 1, Title: "Patient A - Single", ReleaseDate: day(-1)},
+				{CollectionID: 95, ArtistID: 1, Title: "Next Album", ReleaseDate: day(30)},
+			}, nil
+		},
+		songs: []itunes.Song{
+			{TrackID: 92, ArtistID: 1, Title: "B-side", CollectionID: 90, ReleaseDate: day(-1)},
+			{TrackID: 91, ArtistID: 1, Title: "Patient A", CollectionID: 90, ReleaseDate: day(-1)},
+			{TrackID: 96, ArtistID: 1, Title: "Shinka", CollectionID: 95, ReleaseDate: day(-3)},
+		},
+		originals: map[int64]string{91: "患者A", 92: "裏", 96: "シンカ"},
+	}
+	worker(apple, fakeFeed{}, store).WithRecorder(rec).readApple(context.Background(), store.artists)
+	got := map[string]string{}
+	for i := range rec.recorded {
+		got[rec.recorded[i].Title] = rec.recorded[i].AltTitle
+	}
+	if len(got) != 2 || got["Patient A"] != "患者A" || got["Shinka"] != "シンカ" {
+		t.Fatalf("original titles %v", got)
 	}
 }

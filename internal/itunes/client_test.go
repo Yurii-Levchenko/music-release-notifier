@@ -170,3 +170,12 @@ func TestArtistSongsReadsTracks(t *testing.T) {
 		t.Errorf("request %q did not ask for songs", *query)
 	}
 }
+
+func TestOriginalSongTitlesAsksTheJapaneseStore(t *testing.T) {
+	c, query := testClient(t, http.StatusOK, `{"results":[{"wrapperType":"artist"},
+		{"wrapperType":"track","trackId":91,"trackName":"患者A","releaseDate":"2026-10-24T12:00:00Z"}]}`)
+	got, err := c.OriginalSongTitles(context.Background(), "1492604670")
+	if err != nil || got[91] != "患者A" || !strings.Contains(*query, "country=JP") {
+		t.Fatalf("titles %v, query %q, err %v", got, *query, err)
+	}
+}

@@ -377,6 +377,9 @@ func formatRelease(rel notify.Release, now time.Time) string {
 		b.WriteString("\n\n")
 		b.WriteString(listen)
 	}
+	if rel.NotOnAppleMusic && rel.AppleMusicURL == "" {
+		b.WriteString("\nВ Apple Music поки немає")
+	}
 	return b.String()
 }
 
@@ -427,6 +430,8 @@ func listenRow(rel notify.Release) string {
 	switch {
 	case rel.AppleMusicURL != "":
 		parts = append(parts, link(rel.AppleMusicURL, "Apple Music"))
+	case rel.NotOnAppleMusic:
+		// Looked for and not there: a search would only find that out again.
 	case showAll || l.AppleMusic != "":
 		parts = append(parts, link(appleMusicSearchURL(query), "Apple Music"))
 	}
