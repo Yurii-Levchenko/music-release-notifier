@@ -44,6 +44,9 @@ type Release struct {
 	// audio ignores it.
 	PreviewURL   string
 	PreviewTitle string
+	// NotOnAppleMusic is set when the release was looked for in Apple Music
+	// for a day and is not there (D22). False also when nobody looked.
+	NotOnAppleMusic bool
 
 	// Links are the artist's own destinations. Empty is normal: they are
 	// looked up once per artist, and an artist subscribed to before that

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -51,9 +52,12 @@ type NewRelease struct {
 	// here, and artists nobody follows are harmless.
 	CreditedMBIDs []string
 	Title         string
-	PrimaryType   string // Album | Single | EP
-	ReleaseDate   time.Time
-	CoverURL      string
+	// AltTitle is the same title as another store writes it (C63): the
+	// original of one Apple's US store translates. Used for matching only.
+	AltTitle    string
+	PrimaryType string // Album | Single | EP
+	ReleaseDate time.Time
+	CoverURL    string
 }
 
 // FanOut is what one recorded release produced.
@@ -124,25 +128,18 @@ func (r *Releases) Record(ctx context.Context, rel NewRelease, notify bool) (Fan
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	key := MatchKey(rel.Title)
-	if key != nil {
-		if _, err := tx.Exec(ctx,
-			`SELECT pg_advisory_xact_lock(hashtextextended('release:' || $1, 0))`, *key); err != nil {
-			return FanOut{}, fmt.Errorf("lock release %s: %w", describe(rel), err)
-		}
-	}
-
-	known, err := r.findSame(ctx, tx, rel, key)
+	keys := matchKeys(rel)
+	known, err := r.lockAndFind(ctx, tx, rel, keys)
 	if err != nil {
 		return FanOut{}, err
 	}
 	if known != 0 {
 		// Already known, from this source or the other. Nothing to announce;
 		// the first sighting did that.
-		return FanOut{Created: false}, r.enrichAndCommit(ctx, tx, known, rel)
+		return FanOut{Created: false}, r.enrichAndCommit(ctx, tx, known, rel, keys)
 	}
 
-	out, err := insertRelease(ctx, tx, rel, key)
+	out, err := insertRelease(ctx, tx, rel, keys)
 	if err != nil {
 		return FanOut{}, err
 	}
@@ -164,20 +161,94 @@ func (r *Releases) Record(ctx context.Context, rel NewRelease, notify bool) (Fan
 	// for good. DISTINCT ON keeps it to one row for somebody who follows
 	// several of them, about the main artist if they follow that one and
 	// otherwise the first credited one.
+	//
+	// What Apple has not got yet is held (D22): a message about a release
+	// nobody can play is of no use. Only where waiting can end early, though —
+	// Apple is being read successfully, and a followed artist on the release
+	// has an Apple page to read.
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO notifications (user_id, release_id, artist_mbid)
-		SELECT DISTINCT ON (s.user_id) s.user_id, $1::bigint, s.artist_mbid
+		INSERT INTO notifications (user_id, release_id, artist_mbid, held_until)
+		SELECT DISTINCT ON (s.user_id) s.user_id, $1::bigint, s.artist_mbid,
+		       CASE WHEN $3::boolean
+		             AND EXISTS (
+		                 SELECT 1 FROM poll_state
+		                 WHERE source = 'apple'
+		                   AND last_ok_at > now() - make_interval(secs => $4))
+		             AND EXISTS (
+		                 SELECT 1 FROM artists a
+		                 JOIN subscriptions f ON f.artist_mbid = a.mbid
+		                 WHERE a.mbid = ANY($2::uuid[])
+		                   AND coalesce(a.links->>'apple_music', '') <> '')
+		            THEN now() + make_interval(secs => $5)
+		       END
 		FROM subscriptions s
 		WHERE s.artist_mbid = ANY($2::uuid[])
 		ORDER BY s.user_id, array_position($2::uuid[], s.artist_mbid)
 		ON CONFLICT (user_id, release_id) DO NOTHING`,
-		out.ReleaseID, creditedArtists(rel))
+		out.ReleaseID, creditedArtists(rel), rel.AppleCollectionID == 0,
+		appleStale.Seconds(), appleWait.Seconds())
 	if err != nil {
 		return FanOut{}, fmt.Errorf("fan out release %s: %w", describe(rel), err)
 	}
 	out.Notified = int(tag.RowsAffected())
 
 	return out, tx.Commit(ctx)
+}
+
+const (
+	// appleWait is the longest a notification is held for Apple (D22). A
+	// starting value, not a measured one: held_until - created_at of sent rows
+	// is the measurement.
+	appleWait = 24 * time.Hour
+
+	// appleStale is how old Apple's last complete pass may be before holding
+	// for it makes no sense. Passes are half an hour apart.
+	appleStale = 3 * time.Hour
+)
+
+// Enrich adds what rel knows to the release already recorded, if there is one,
+// and records nothing otherwise. For a source that recognizes a release but is
+// not the one to announce it: Apple files a guest appearance under an artist
+// nobody follows, so announcing it is left to ListenBrainz (D18), but its
+// link, cover and arrival in the store are as good as for any other.
+func (r *Releases) Enrich(ctx context.Context, rel NewRelease) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	keys := matchKeys(rel)
+	known, err := r.lockAndFind(ctx, tx, rel, keys)
+	if err != nil || known == 0 {
+		return err
+	}
+	return r.enrichAndCommit(ctx, tx, known, rel, keys)
+}
+
+// matchKeys are the match keys a release goes by: its title's and, when that
+// differs, its alternative title's.
+func matchKeys(rel NewRelease) []string {
+	var keys []string
+	for _, title := range []string{rel.Title, rel.AltTitle} {
+		if key := MatchKey(title); key != nil && !slices.Contains(keys, *key) {
+			keys = append(keys, *key)
+		}
+	}
+	return keys
+}
+
+// lockAndFind takes the advisory lock of every key and looks the release up.
+// In sorted order, so that two workers holding one key each cannot wait for
+// the other's.
+func (r *Releases) lockAndFind(ctx context.Context, tx pgx.Tx, rel NewRelease, keys []string) (int64, error) {
+	for _, key := range slices.Sorted(slices.Values(keys)) {
+		if _, err := tx.Exec(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended('release:' || $1, 0))`, key); err != nil {
+			return 0, fmt.Errorf("lock release %s: %w", describe(rel), err)
+		}
+	}
+	return r.findSame(ctx, tx, rel, keys)
 }
 
 // sameReleaseWindow is how far apart two sources' dates for one release may
@@ -194,7 +265,7 @@ const sameReleaseWindow = 7
 // source — two MusicBrainz release groups, which are two releases (D7). Two
 // Apple collections are not: Apple lists a clean and an explicit edition, or a
 // deluxe, as separate collections of one release.
-func (r *Releases) findSame(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) (int64, error) {
+func (r *Releases) findSame(ctx context.Context, tx pgx.Tx, rel NewRelease, keys []string) (int64, error) {
 	var id int64
 	err := tx.QueryRow(ctx, `
 		SELECT id FROM releases
@@ -208,7 +279,7 @@ func (r *Releases) findSame(ctx context.Context, tx pgx.Tx, rel NewRelease, key 
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return 0, fmt.Errorf("find release %s: %w", describe(rel), err)
 	}
-	if key == nil {
+	if len(keys) == 0 {
 		return 0, nil
 	}
 
@@ -222,13 +293,13 @@ func (r *Releases) findSame(ctx context.Context, tx pgx.Tx, rel NewRelease, key 
 	fromListenBrainz := rel.ReleaseGroupMBID != ""
 	err = tx.QueryRow(ctx, `
 		SELECT id FROM releases
-		WHERE match_key = $1
+		WHERE (match_key = ANY($1) OR alt_match_key = ANY($1))
 		  AND artist_mbid = ANY($2::uuid[])
 		  AND release_date BETWEEN $3::date - $4::int AND $3::date + $4::int
 		  AND (NOT $5 OR release_group_mbid IS NULL OR primary_type = $6)
 		ORDER BY abs(release_date - $3::date), id
 		LIMIT 1`,
-		*key, creditedArtists(rel), rel.ReleaseDate, sameReleaseWindow, fromListenBrainz,
+		keys, creditedArtists(rel), rel.ReleaseDate, sameReleaseWindow, fromListenBrainz,
 		rel.PrimaryType).Scan(&id)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -239,31 +310,40 @@ func (r *Releases) findSame(ctx context.Context, tx pgx.Tx, rel NewRelease, key 
 	return id, nil
 }
 
-func (r *Releases) enrichAndCommit(ctx context.Context, tx pgx.Tx, id int64, rel NewRelease) error {
-	if err := r.enrich(ctx, tx, id, rel); err != nil {
+func (r *Releases) enrichAndCommit(
+	ctx context.Context, tx pgx.Tx, id int64, rel NewRelease, keys []string,
+) error {
+	if err := r.enrich(ctx, tx, id, rel, keys); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 // insertRelease records a release nobody has seen yet.
-func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) (FanOut, error) {
+func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, keys []string) (FanOut, error) {
 	out := FanOut{Created: true}
+	var key, altKey *string
+	if len(keys) > 0 {
+		key = &keys[0]
+	}
+	if len(keys) > 1 {
+		altKey = &keys[1]
+	}
 	err := tx.QueryRow(ctx, `
 		INSERT INTO releases
 			(release_group_mbid, apple_collection_id, apple_url, artist_mbid, title,
 			 primary_type, release_date, cover_url, dedup_key, match_key,
 			 apple_cover_url, explicit, track_count, from_album, from_album_date,
-			 preview_url, preview_title)
+			 preview_url, preview_title, alt_match_key)
 		VALUES (NULLIF($1, '')::uuid, NULLIF($2::bigint, 0), NULLIF($3, ''), $4, $5,
 		        $6, $7, NULLIF($8, ''), $9, $10,
 		        NULLIF($11, ''), $12, NULLIF($13::int, 0), NULLIF($14, ''), $15,
-		        NULLIF($16, ''), NULLIF($17, ''))
+		        NULLIF($16, ''), NULLIF($17, ''), $18)
 		RETURNING id`,
 		rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.ArtistMBID, rel.Title,
 		rel.PrimaryType, rel.ReleaseDate, rel.CoverURL, DedupKey(rel), key,
 		rel.AppleCoverURL, rel.Explicit, rel.TrackCount, rel.FromAlbum, nullDate(rel.FromAlbumDate),
-		rel.PreviewURL, rel.PreviewTitle,
+		rel.PreviewURL, rel.PreviewTitle, altKey,
 	).Scan(&out.ReleaseID)
 	if err != nil {
 		return FanOut{}, fmt.Errorf("insert release %s: %w", describe(rel), err)
@@ -278,7 +358,7 @@ func insertRelease(ctx context.Context, tx pgx.Tx, rel NewRelease, key *string) 
 // out are marked for an update (D21): ListenBrainz usually sees a release
 // hours before Apple does, so without this the first message is the one with
 // no Apple cover, link or preview, and it stays that way.
-func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelease) error {
+func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelease, keys []string) error {
 	var shown bool
 	err := tx.QueryRow(ctx, `
 		WITH old AS (
@@ -300,7 +380,10 @@ func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelea
 			from_album          = COALESCE(r.from_album, NULLIF($9, '')),
 			from_album_date     = COALESCE(r.from_album_date, $10),
 			preview_url         = COALESCE(r.preview_url, NULLIF($11, '')),
-			preview_title       = COALESCE(r.preview_title, NULLIF($12, ''))
+			preview_title       = COALESCE(r.preview_title, NULLIF($12, '')),
+			alt_match_key       = COALESCE(r.alt_match_key,
+			                               (SELECT k FROM unnest($13::text[]) k
+			                                WHERE k <> r.match_key LIMIT 1))
 		FROM old
 		WHERE r.id = $1
 		-- The CTE reads the row as it was; RETURNING sees it as it is now.
@@ -311,21 +394,33 @@ func (r *Releases) enrich(ctx context.Context, tx pgx.Tx, id int64, rel NewRelea
 		           r.from_album, r.from_album_date, r.preview_url)`,
 		id, rel.ReleaseGroupMBID, rel.AppleCollectionID, rel.AppleURL, rel.CoverURL,
 		rel.AppleCoverURL, rel.Explicit, rel.TrackCount, rel.FromAlbum, nullDate(rel.FromAlbumDate),
-		rel.PreviewURL, rel.PreviewTitle).Scan(&shown)
+		rel.PreviewURL, rel.PreviewTitle, keys).Scan(&shown)
 	if err != nil {
 		return fmt.Errorf("enrich release %s: %w", describe(rel), err)
 	}
-	if !shown {
+	if shown {
+		// Pending ones too: a row claimed before this commit is being sent with
+		// what the release used to say. Its update finds nothing to change if
+		// the claim came after, which costs one request. Not the held ones:
+		// nobody can have claimed them.
+		if _, err := tx.Exec(ctx, `
+			UPDATE notifications
+			SET refresh_due = now(), refresh_attempts = 0
+			WHERE release_id = $1
+			  AND (state = 'sent'
+			       OR (state = 'pending' AND (held_until IS NULL OR held_until <= now())))`, id); err != nil {
+			return fmt.Errorf("mark notifications of release %s for an update: %w", describe(rel), err)
+		}
+	}
+	if rel.AppleCollectionID == 0 {
 		return nil
 	}
-	// Pending ones too: a row claimed before this commit is being sent with
-	// what the release used to say. Its update finds nothing to change if the
-	// claim came after, which costs one request.
+	// Apple has it: what was waiting for that goes out now (D22).
 	if _, err := tx.Exec(ctx, `
 		UPDATE notifications
-		SET refresh_due = now(), refresh_attempts = 0
-		WHERE release_id = $1 AND state IN ('pending', 'sent')`, id); err != nil {
-		return fmt.Errorf("mark notifications of release %s for an update: %w", describe(rel), err)
+		SET held_until = now()
+		WHERE release_id = $1 AND state = 'pending' AND held_until > now()`, id); err != nil {
+		return fmt.Errorf("release held notifications of %s: %w", describe(rel), err)
 	}
 	return nil
 }
